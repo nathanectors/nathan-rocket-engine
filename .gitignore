@@ -1,0 +1,8 @@
+/target
+/.embuild/
+/sdkconfig
+/sdkconfig.old
+/desktop/node_modules/
+/desktop/dist/
+/desktop/src-tauri/gen/
+.DS_Store

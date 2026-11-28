@@ -1,0 +1,36 @@
+[workspace]
+members = ["esc-core", "esc-protocol", "firmware", "lab-host", "xtask", "desktop/src-tauri"]
+default-members = ["esc-core", "esc-protocol", "lab-host", "xtask"]
+resolver = "2"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+esc-core = { path = "esc-core" }
+esc-protocol = { path = "esc-protocol" }
+lab-host = { path = "lab-host" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = "4"
+esp-idf-hal = "0.45"
+esp-idf-svc = "0.51"
+esp-idf-sys = { version = "0.36", features = ["binstart"] }
+embuild = "0.33"
+tauri = "2"
+tauri-build = "2"
+rfd = "0.15"
+ctrlc = "3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

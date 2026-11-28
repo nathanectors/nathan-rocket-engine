@@ -1,0 +1,14 @@
+[target.xtensa-esp32-espidf]
+linker = "ldproxy"
+rustflags = ["--cfg", "espidf_time64"]
+
+[unstable]
+build-std = ["std", "panic_abort"]
+
+[env]
+MCU = "esp32"
+ESP_IDF_VERSION = "v5.3.3"
+ESP_IDF_SYS_ROOT_CRATE = "esc-lab"
+
+[alias]
+xtask = "run --locked -p xtask --"

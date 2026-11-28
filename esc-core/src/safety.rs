@@ -1,0 +1,2 @@
+pub const ARM_DWELL_MS: u64 = 3000;
+pub const CALIBRATION_WINDOW_MS: u64 = 10000;

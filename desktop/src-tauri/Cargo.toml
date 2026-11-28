@@ -1,0 +1,18 @@
+[package]
+name = "nathan-laboratory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+[dependencies]
+lab-host.workspace = true
+esc-core.workspace = true
+esc-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+rfd.workspace = true
+[build-dependencies]
+tauri-build.workspace = true
+[lints]
+workspace = true

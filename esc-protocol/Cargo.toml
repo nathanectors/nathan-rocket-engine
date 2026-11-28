@@ -1,0 +1,11 @@
+[package]
+name = "esc-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+esc-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+[lints]
+workspace = true
