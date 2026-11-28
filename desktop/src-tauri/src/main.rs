@@ -128,14 +128,158 @@ async fn experiment_outcome(lab: State<'_, Laboratory>, outcome: String) -> Resu
 async fn export_logs(lab: State<'_, Laboratory>, csv: bool) -> Result<String, String> {
     lab.export_logs(csv).map_err(|e| e.to_string())
 }
+#[tauri::command]
+async fn workflow_edit(lab: State<'_, Laboratory>) -> Result<(), String> {
+    lab.invalidate_review();
+    Ok(())
+}
+#[tauri::command]
+async fn workflow_navigate(
+    lab: State<'_, Laboratory>,
+    step: lab_host::workflow::Step,
+) -> Result<(), String> {
+    lab.navigate(step).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn workflow_apply(
+    lab: State<'_, Laboratory>,
+    config: esc_core::config::Config,
+) -> Result<(), String> {
+    lab.apply_review_settings(config).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn workflow_save(
+    lab: State<'_, Laboratory>,
+    name: String,
+    config: esc_core::config::Config,
+    review: lab_host::workflow::Review,
+) -> Result<(), String> {
+    lab.save_review(name, config, review)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn workflow_select(lab: State<'_, Laboratory>, name: String) -> Result<Profile, String> {
+    lab.select_profile(&name).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn workflow_inspect(
+    lab: State<'_, Laboratory>,
+    config: esc_core::config::Config,
+    simulation_extended: bool,
+    review: Option<lab_host::workflow::Review>,
+) -> Result<lab_host::workflow::Inspection, String> {
+    let mut inspection = lab
+        .inspect_settings(config.clone(), simulation_extended)
+        .map_err(|e| e.to_string())?;
+    inspection.review = review.map(|r| lab.review_evidence(&config, r));
+    Ok(inspection)
+}
+#[tauri::command]
+async fn workflow_draft(
+    lab: State<'_, Laboratory>,
+    name: String,
+    config: esc_core::config::Config,
+    review: lab_host::workflow::Review,
+) -> Result<(), String> {
+    lab.save_draft(name, config, review)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn workflow_record(
+    lab: State<'_, Laboratory>,
+    config: esc_core::config::Config,
+    review: lab_host::workflow::Review,
+    kind: String,
+) -> Result<lab_host::workflow::Review, String> {
+    lab.record_verification(config, review, kind)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn workflow_simulation_apply(
+    lab: State<'_, Laboratory>,
+    config: esc_core::config::Config,
+) -> Result<(), String> {
+    lab.apply_settings(config, true).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn workflow_control(
+    lab: State<'_, Laboratory>,
+    action: lab_host::workflow::Control,
+    authorized: bool,
+) -> Result<(), String> {
+    lab.control(action, authorized).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn audio_snapshot(
+    lab: State<'_, Laboratory>,
+) -> Result<lab_host::acoustics::AudioView, String> {
+    lab.acoustics
+        .view(&lab.view().map_err(|e| e.to_string())?.device)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn audio_devices() -> Result<Vec<lab_host::acoustics::Microphone>, String> {
+    lab_host::acoustics::Acoustics::microphones().map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn audio_action(
+    lab: State<'_, Laboratory>,
+    action: lab_host::acoustics::Action,
+    battery: Option<lab_host::diagnostics::Battery>,
+    esc_model: String,
+) -> Result<(), String> {
+    let context = lab
+        .diagnostic_context(battery, esc_model)
+        .map_err(|e| e.to_string())?;
+    let snapshot = lab.view().map_err(|e| e.to_string())?.device;
+    lab.acoustics
+        .act(action, context, &snapshot, true)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn audio_export(
+    lab: State<'_, Laboratory>,
+    ids: Vec<String>,
+) -> Result<Option<String>, String> {
+    let Some(parent) = rfd::AsyncFileDialog::new()
+        .set_title("Choose a folder for the local WAV + JSON diagnostic bundle")
+        .pick_folder()
+        .await
+    else {
+        return Ok(None);
+    };
+    lab.acoustics
+        .export(parent.path().to_path_buf(), ids)
+        .map(|p| Some(p.to_string_lossy().into_owned()))
+        .map_err(|e| e.to_string())
+}
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
             let directory = app.path().app_data_dir()?;
-            app.manage(Laboratory::new(directory)?);
+            let lab = Laboratory::new(directory)?;
+            let startup = lab.clone();
+            app.manage(lab);
+            std::thread::spawn(move || {
+                let _ = startup.restore_startup(true);
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            audio_snapshot,
+            audio_devices,
+            audio_action,
+            audio_export,
+            workflow_select,
+            workflow_inspect,
+            workflow_draft,
+            workflow_record,
+            workflow_simulation_apply,
+            workflow_edit,
+            workflow_navigate,
+            workflow_apply,
+            workflow_save,
+            workflow_control,
             snapshot,
             ports,
             doctor,
@@ -162,6 +306,7 @@ fn main() {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 let lab = app.state::<Laboratory>();
                 lab.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                lab.acoustics.stop();
                 let _ = lab.stop();
                 let _ = lab.disconnect();
             }

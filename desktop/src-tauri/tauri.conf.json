@@ -3,7 +3,34 @@
   "productName": "Nathan Rocket Engine Laboratory",
   "version": "0.2.0",
   "identifier": "engineering.nathan.esc-laboratory",
-  "build": {"beforeDevCommand":"npm run dev", "devUrl":"http://localhost:1420", "beforeBuildCommand":"npm run build", "frontendDist":"../dist"},
-  "app": {"windows":[{"title":"Nathan Rocket Engine Laboratory","width":1440,"height":960,"minWidth":960,"minHeight":680}], "security":{"csp":"default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420; img-src 'self' asset: data:"}},
-  "bundle": {"active":true,"targets":["app"]}
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Nathan Rocket Engine Laboratory",
+        "width": 1440,
+        "height": 960,
+        "minWidth": 960,
+        "minHeight": 680
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420; img-src 'self' asset: data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "app"
+    ],
+    "macOS": {
+      "infoPlist": "Info.plist",
+      "entitlements": "Entitlements.plist"
+    }
+  }
 }

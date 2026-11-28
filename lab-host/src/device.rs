@@ -54,6 +54,8 @@ pub fn ports() -> Result<Vec<Port>> {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Log {
+    #[serde(default)]
+    pub monotonic_ms: u64,
     pub timestamp_ms: u64,
     pub category: String,
     pub level: String,
@@ -62,6 +64,7 @@ pub struct Log {
 }
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Snapshot {
+    pub connection_id: u64,
     pub connected: bool,
     pub connecting: bool,
     pub target: String,
@@ -84,6 +87,7 @@ fn log(
 ) {
     let mut s = s.lock().unwrap();
     s.history.push(Log {
+        monotonic_ms: crate::store::monotonic_ms(),
         timestamp_ms: timestamp(),
         category: category.into(),
         level: level.into(),
@@ -193,7 +197,9 @@ impl Connection {
             }
         };
         let (tx, rx) = mpsc::sync_channel(32);
+        static NEXT_CONNECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let snapshot = Arc::new(Mutex::new(Snapshot {
+            connection_id: NEXT_CONNECTION.fetch_add(1, Ordering::SeqCst),
             target: target.into(),
             simulated: target.starts_with("simulator"),
             connecting: true,

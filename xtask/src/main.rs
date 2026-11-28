@@ -84,8 +84,8 @@ fn main() -> Result<()> {
         "build"=>{frontend()?;npm(&["run", "tauri", "--", "build", "--", "--locked"])?;}
         "test"=>{
             cargo(&["fmt","--all","--","--check"])?;
-            cargo(&["test","--locked","-p","esc-core","-p","esc-protocol","-p","lab-host","-p","xtask"])?;
-            cargo(&["clippy","--locked","-p","esc-core","-p","esc-protocol","-p","lab-host","-p","xtask","--all-targets","--","-D","warnings"])?;
+            cargo(&["test","--locked","-p","esc-diagnostics","-p","esc-audio","-p","esc-core","-p","esc-protocol","-p","lab-host","-p","xtask"])?;
+            cargo(&["clippy","--locked","-p","esc-diagnostics","-p","esc-audio","-p","esc-core","-p","esc-protocol","-p","lab-host","-p","xtask","--all-targets","--","-D","warnings"])?;
             frontend()?;npm(&["run","lint"])?;npm(&["test"])?;
         }
         "firmware-build"=>{run(tooling::firmware_build(&repo)?)?;tooling::record_build(&repo)?;},

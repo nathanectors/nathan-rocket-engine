@@ -1,6 +1,6 @@
 # Nathan Rocket Engine Laboratory
 
-A native **Tauri v2 + Rust + Svelte** engineering workstation for an original Xtensa ESP32 and an unloaded brushless ESC. Firmware uses ESP-IDF HAL hardware LEDC on GPIO25. The desktop, simulator and firmware share the same versioned serial protocol and independent firmware safety rules. No Arduino or Wi-Fi.
+A guided **Setup → Configure → Run** native Tauri v2 + Rust + Svelte application for an original Xtensa ESP32 and an unloaded brushless ESC. Firmware uses ESP-IDF HAL hardware LEDC on GPIO25. The desktop, simulator and firmware share the same versioned serial protocol and independent firmware safety rules. No Arduino or Wi-Fi.
 
 ## Quick start
 
@@ -8,11 +8,11 @@ A native **Tauri v2 + Rust + Svelte** engineering workstation for an original Xt
 2. Run `cargo xtask setup` once.
 3. Run `cargo xtask dev`.
 4. Connect the ESP32 to USB, leaving the ESC battery disconnected.
-5. Open **Devices**, select its serial port, review the physical-safety confirmation and connect.
-6. Open **Firmware → Build & Flash** and explicitly authorize deployment with battery disconnected.
-7. Configure and test the ESC using **Laboratory** and **Experiments**.
+5. In **Setup**, select the detected controller and check its installed firmware. Unrelated ports stay under connection options.
+6. Use **Build & Flash** in the same Setup screen if compatible firmware is missing. Explicitly confirm disconnected motor battery power.
+7. Follow **Configure** to review requirements, apply conservative settings, record verification, and save a motor profile. Then open **Run** and explicitly enable control.
 
-Try **Devices → Simulator → Connect & handshake** first. It exercises the real Rust protocol/state machine without opening hardware. Startup only enumerates ports; it never opens, resets, flashes or arms a physical device.
+Try **Setup → No controller handy? Try practice mode** first. It exercises the real Rust protocol/state machine without opening hardware. On subsequent launches, the production app reconnects the previously selected available ESP32, checks its firmware and restores a compatible saved profile. Opening USB may reset the board. It never automatically flashes, arms or restores a motor command. Keep a battery disconnect accessible.
 
 ### One-time prerequisites
 
@@ -47,21 +47,35 @@ You do **not** need to source export-esp.sh. The task runner locates ESP libclan
 | `cargo xtask flash --port /dev/cu.YOUR_DEVICE --authorize-flash --battery-disconnected` | Explicitly authorized CLI flash; do not run with ESC battery connected |
 | `cargo xtask clean` | Remove generated Cargo build outputs; does not delete saved experiments/profiles or toolchains |
 
-Artifacts: `target/xtensa-esp32-espidf/release/esc-lab` and `target/release/bundle/macos/Nathan Rocket Engine Laboratory.app`. The desktop firmware pane also provides target-specific cache cleaning. The native bundle is a local developer application, not a notarized public distribution; keep the source checkout and build tools available for firmware management.
+Artifacts: `target/xtensa-esp32-espidf/release/esc-lab` and `target/release/bundle/macos/Nathan Rocket Engine Laboratory.app`. Firmware build/flash/reset/cache operations remain available in the Rust backend and task runner. The native bundle is a local developer application, not a notarized public distribution; keep the source checkout and build tools available for firmware management.
 
 Root Cargo.toml centralizes package metadata, dependency versions and lints. Stable crates use major requirements and pre-1.0 crates major.minor requirements. Cargo.lock and desktop/package-lock.json fix resolved versions; supported build commands use locked dependencies, and startup never performs cargo update. ESP crates remain on the proven compatible HAL 0.45 / SVC 0.51 / SYS 0.36 family, with embuild 0.33. **The exact ESP-IDF SDK v5.3.3 is intentional**: SDK versions are not Cargo dependency versions and changes need independent firmware validation. No patch-specific crate exceptions are currently required.
 
-## Desktop workflow
+## Three-step workflow
 
-- **Devices:** USB discovery, likely ESP32 UART bridges, manual port entry, explicit connect/disconnect, baud rate, chip identity from firmware, build timestamp, version, Git commit, protocol and capabilities. Connection failures are visible; reopening requires a fresh handshake. Simulator error/mismatch devices are available for diagnostics.
-- **Firmware:** Build only, Build & Flash, flash last successful build, choose a compatible local ELF, reset, clean and streamed compiler/flashing logs. Physical deployment requires authorization plus battery-disconnected confirmation. The backend requests STOP/disarm, closes serial, builds with the Xtensa compiler, validates the original-ESP32/protocol image marker, runs espflash, reconnects, checks protocol and expected firmware version, and verifies Disarmed/signal OFF. Only one firmware operation can own the device. Cancel kills its subprocess group. A failed reconnect never restores throttle.
-- **Laboratory:** runtime mode, endpoints, neutral, frequency, arming pulse/dwell, restricted range, ramp duration/step and watchdog. GPIO25 is intentionally fixed and reported as the only supported pin. Apply is explicit and firmware requires Disarmed/signal OFF. Arming pulse blank means mode-specific stop; another arming hypothesis must remain inside the restricted range. Range extension requires explicit approval. Confirm physical arming separately after dwell. Commanded pulse, period, frequency, duty, signal, state, watchdog and ACK are displayed with a PWM waveform preview.
-- **Experiments:** ten guided procedures for minimum/neutral startup, both power/signal orders, dwell, starting/running thresholds, acceleration, signal loss and calibration. Each shows objectives, preconditions, configuration, procedure and expected/unknown behavior. Preview the entire run and authorize movement first; physical arming/calibration still pause for separate confirmation. Record actual motion and beep patterns, then classify pass/fail/inconclusive.
-- **Designer:** import/edit typed JSON, validate, save revisions, preview and execute bounded steps. Confirmations/observations pause execution. Waits are at most 60 seconds each, total waits at most ten minutes, ramps at most 60 seconds, and runs at most 15 minutes. STOP is terminal even if later steps exist. Firmware revalidates every command; an invalid/rejected step stops the run.
-- **Profiles:** create, edit, duplicate, restore hypotheses, import/export, and load into the runtime editor. No profile is automatically sent to hardware. Verified/unverified evidence is separate; saving creates a new revision instead of overwriting earlier evidence.
-- **Logs:** live structured command/response history, error filtering/search, copy, JSON/CSV export, build/flash output, timestamped experiments/state transitions, and plots for commanded pulse, frequency, duty and state. Live histories are bounded (400 device entries / 2000 build lines); export useful sessions before they roll over. JSON export includes saved experiment results and build output. No physical sensor values are invented.
+**1. Setup** finds likely ESP32 adapters and automatically selects a single compatible adapter, filtering macOS port aliases. Connect over USB with motor battery disconnected. Check existing firmware, or use Build & Flash with explicit physical-safety confirmation. Progress uses plain English; compiler output and environment checks live under Setup troubleshooting. A successful compatible handshake enables Continue to Configure. A missing controller can be replaced by the clearly labeled practice simulator.
 
-STOP remains in the header and confirmation dialog; **Escape requests STOP**. Hiding the interface also requests STOP. Desktop heartbeat runs only with a recent UI polling lease; firmware independently disarms when accepted commands stop arriving. Automatic telemetry does not refresh the device watchdog. A background process, disconnected UI, software crash or autonomous PWM peripheral is not an independent emergency-stop mechanism.
+**2. Configure** is a compact two-column workspace: edit operating mode, frequency, stop/neutral, pulse limits, restricted test range, arming pulse/dwell, ramp parameters and heartbeat. Units and tooltips are beside the controls. Draft validation uses the shared firmware safety rules; Apply supported settings requires disabled output and does not arm. The WANGCL defaults are unverified hypotheses. In particular, 1000–1100 µs is a **software test restriction**, not a measured ESC operating range. Physical range extension is unavailable in this workspace; broader simulation ranges require an explicit simulation-only choice.
+
+Saved, draft, acknowledged and verified settings are shown separately. Undo returns to acknowledged settings; Restore saved and Restore experimental defaults are also available. Save draft permits incomplete diagnostics. Save configuration qualifies Run only when the applicable prerequisites are satisfied. Use a different profile name or Save as new to create another profile; saving the same name appends a revision. The latest selection is remembered.
+
+Contextual diagnostics cover signal timing/voltage, stop/neutral and actual arming response. Select a motor observation (nothing, beeps, twitching, smooth rotation, unexpected stop or other), record notes/reference and the result, then Record diagnostic result. These are explicit operator attestations, not measurements by the app. Twitching prompts checks of wiring, power, arming and commutation rather than an automatic throttle increase. Inspect command, acknowledgement & evidence separates sent PWM from physical observations. Signal, stop and arming records retain date, settings and controller/firmware binding. Changing arming dwell invalidates arming evidence while preserving signal and stop evidence; frequency changes invalidate all three. No sweeps or operating-limit discovery run automatically.
+
+Profiles persist model, settings, observations, diagnostic records, modified/validated dates and controller/firmware/protocol binding. On restart, a matching factory controller identity, firmware version/build/git, protocol and configuration allow safe conservative settings restoration and direct navigation to Run. Incomplete, changed or incompatible profiles route to Configure with a reason. Firmware without stable identity requires manual verification; no automatic flashing occurs. The controller identity does not identify a replaced ESC or motor: reverify after bench hardware changes, and confirm the same bench before Enable. Simulation evidence never qualifies physical hardware. Advanced options contain profile files and existing unloaded diagnostic procedures, not ordinary configuration fields.
+
+**3. Run** shows a large commanded percentage, a slider, an explicit Enable/Disable control, and STOP. The percentage covers only the reviewed forward test range from configured stop to restricted maximum; it is **not actual speed or full ESC throttle**. Enable starts the existing firmware arming sequence. Confirm observed arming separately after the required dwell; elapsed time alone never arms it. Every command remains subject to the firmware watchdog, ranges, faults and confirmation rules. The active profile and Edit configuration shortcut are prominent. PWM details are collapsed. No RPM/current/temperature/voltage appears without sensors.
+
+**STOP is persistent**, including in confirmation dialogs; Escape also requests STOP. Hiding the interface requests STOP. A stop command never proves that physical rotation has ceased. Independent motor power removal requires the physical battery disconnect.
+
+**Diagnostics** is a collapsed panel shared by the three steps. It holds internal state names, technical console, logs, filtering, copying and JSON/CSV export. No raw JSON or serialized experiment definition appears in the normal flow. Live histories remain bounded (400 device entries / 2000 build lines). No sensor readings are invented.
+
+## UI tests and screenshots
+
+`cargo xtask test` runs existing host tests, strict formatting/Clippy, Svelte/TypeScript/accessibility checks, unit tests and Playwright browser tests. The browser runtime is installed automatically on the first test run; this needs network access once, but adds no startup command to `cargo xtask dev`.
+
+Browser tests drive the **actual Rust simulator** through a loopback-only, feature-gated adapter. That adapter has no physical serial, flashing or subprocess endpoint and is not part of the production desktop build. They cover all three steps, profile saving/reuse, prerequisite gating, setting invalidation, command/arming/STOP, firmware mismatch, USB selection metadata and the battery-disconnect approval gate. Physical device metadata in one discovery test is synthetic; no device is opened.
+
+Screenshots regenerated by the browser suite: [Setup](docs/screenshots/01-setup-dark.png), [Configure](docs/screenshots/02-configure-dark.png), [Run](docs/screenshots/03-run-dark.png), [light theme](docs/screenshots/04-run-light.png), [returning-user Run](docs/screenshots/05-returning-run-dark.png). These use practice data and are not physical hardware verification.
 
 ## Hardware and first power-on
 
@@ -107,3 +121,11 @@ Verify GPIO25 with a 3.3 V-compatible logic analyser, common ground, >=10 MHz sa
 Host tests run without ESP32 hardware. They cover conversion/overflow, configuration, arming, ramps, STOP, watchdog, protocol compatibility/serialization, serial failure, reconnect, simulator integration, experiment validation/cancellation, append-only storage and subprocess handling. Frontend tests cover commanded waveform geometry, plots, filtering and timestamps. Desktop Rust and firmware cross-compilation are checked separately. The simulator deliberately does not model ESC electronics, tones or physical motion.
 
 Hardware acceptance remains operator work: actual GPIO boot/reset voltage and timing, ESC 3.3 V recognition, waveform jitter, physical arming, calibration, signal-loss behavior, USB reset/flash/reconnect on this particular board, and real motor stopping. No physical device was opened, reset, flashed or driven during implementation.
+
+## Listen and Smart Configure
+
+Configure now separates startup/safety settings from live Run commands, shows ESP32-reported values beside each draft, and warns when restricted endpoints are identical. **Restore Defaults** changes only the draft. The contextual twitching guide and commanded-PWM diagnostics help inspect the problem without raising throttle.
+
+**Listen to your ESC** captures microphone audio locally only after Start listening. Rust detects tonal sequences and shows their waveform, durations, frequencies, gaps and a common device-event timeline. Save/compare labelled WAV recordings and export a local WAV + JSON bundle. Tones do not establish WANGCL meanings or successful arming. Optional HRB 3S battery metadata records label specifications, not measured health/voltage/current.
+
+**Smart Configure** ranks read-only investigations, records supporting/contradicting evidence and remembers scoped results. Recommendations enter an editable draft; nothing is automatically applied or armed. Fully automatic diagnosis is available only for synthetic scenarios in simulation. Screenshots: [Configure with diagnostics](docs/screenshots/06-smart-configure-dark.png), [focused Smart Configure assistant](docs/screenshots/07-smart-assistant-dark.png). See [acoustic diagnostics and Smart Configure](docs/acoustic-diagnostics.md) for operation, architecture and remaining physical acceptance checks.

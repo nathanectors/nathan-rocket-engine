@@ -1,3 +1,4 @@
+import type { Review, WorkflowStatus } from './ux';
 export interface Config {
   min: number;
   max: number;
@@ -29,6 +30,7 @@ export interface Telemetry {
   watchdog_remaining_ms: number;
 }
 export interface Capabilities {
+  device_id?: string | null;
   firmware_version: string;
   build_timestamp: string;
   git_commit: string;
@@ -62,11 +64,17 @@ export interface Experiment {
   steps: Record<string, unknown>[];
 }
 export interface Profile {
+  battery?: import('./acoustics').Battery | null;
+  device?: Capabilities | null;
+  binding?: string | null;
+  modified_ms?: number;
+  validated_ms?: number | null;
   name: string;
   config: Config;
   verified: string[];
   unverified: string[];
   notes: string;
+  review?: Review | null;
 }
 export interface RecordResult {
   id: string;
@@ -78,6 +86,8 @@ export interface RecordResult {
   observations: { timestamp_ms: number; step: number; actual: string; beeps: string }[];
 }
 export interface View {
+  selected_profile: string;
+  workflow: WorkflowStatus;
   device: {
     connected: boolean;
     connecting: boolean;
@@ -99,7 +109,14 @@ export interface View {
       record: RecordResult | null;
     };
   };
-  job: { busy: boolean; action: string; status: string; logs: string[]; artifact: string | null };
+  job: {
+    busy: boolean;
+    action: string;
+    status: string;
+    phase: string;
+    logs: string[];
+    artifact: string | null;
+  };
   profiles: Profile[];
   templates: Experiment[];
   experiments: Experiment[];

@@ -4,117 +4,162 @@
   import {
     defaultConfig,
     waveform,
-    plot,
     filteredLogs,
-    utc,
+    type Config,
     type View,
     type Port,
-    type Config,
     type Profile,
     type Experiment,
   } from './models';
+  import {
+    newReview,
+    retainEvidence,
+    observationGuidance,
+    compatiblePorts,
+    friendlyError,
+    operatingStatus,
+    stepDescription,
+    type Review,
+    type WorkflowStep,
+  } from './ux';
   import './style.css';
+  import AcousticPanel from './AcousticPanel.svelte';
+  import { hrbBattery, type Battery } from './acoustics';
+  let acousticPanel: AcousticPanel | null = null;
   let view: View | null = null,
     ports: Port[] = [],
-    page = 'Laboratory',
-    target = 'simulator',
+    target = '',
+    allPorts = false,
     theme = localStorage.getItem('theme') || 'dark';
+  let form: Config = { ...defaultConfig },
+    review: Review = newReview(),
+    name = localStorage.getItem('motor-profile-name') || 'My motor bench',
+    percent = 0;
   let error = '',
+    technicalError = '',
     notice = '',
-    form: Config = { ...defaultConfig },
-    pulse = 1010,
-    commandLine = '',
-    filter = '',
-    onlyErrors = false,
-    expectedVersion = '0.2.0',
-    image: string | null = null;
-  let selectedGuide = 0,
-    designer = '',
-    profileText = '',
-    profileName = 'WANGCL 40A — experimental',
-    actual = '',
-    beeps = '',
-    health: { name: string; ready: boolean; detail: string; remediation: string }[] = [];
-  let confirmation: {
-      title: string;
-      body: string;
-      action: () => Promise<void>;
-      physical: boolean;
-    } | null = null,
-    consent = false,
-    batterySafe = false;
-  let loaded = false,
+    pending = false,
+    polling = false,
     lastError = '',
-    polling = false;
-  const pages = [
-    'Laboratory',
-    'Devices',
-    'Firmware',
-    'Experiments',
-    'Designer',
-    'Profiles',
-    'Logs',
-  ];
-  $: telemetry = view?.device.telemetry;
+    filter = '',
+    errorsOnly = false,
+    commandLine = '';
+  let consent = false,
+    powerDisconnected = false,
+    modal: { title: string; body: string; physical: boolean; action: () => Promise<void> } | null =
+      null;
+  let health: { name: string; ready: boolean; detail: string; remediation: string }[] = [],
+    selectedProfile = '',
+    selectedGuide = 0,
+    actual = '',
+    beeps = '';
+  let customName = 'My bench procedure',
+    customSteps: Record<string, unknown>[] = [],
+    stepType = 'wait',
+    stepValue = 1000;
+  $: workflow = view?.workflow;
+  $: step = (workflow?.step || 'setup') as WorkflowStep;
   $: connected = !!view?.device.connected;
-  $: simulation = !!view?.device.simulated;
-  $: config = telemetry?.config || defaultConfig;
+  $: simulated = !!view?.device.simulated;
+  $: telemetry = view?.device.telemetry;
+  $: candidates = compatiblePorts(ports, allPorts);
+  $: state = telemetry?.state || 'Boot';
+  $: enabled = connected && ['Ready', 'Running'].includes(state);
+  $: busy = !!view?.job.busy;
   $: guide = view?.templates[selectedGuide];
-  $: entries = filteredLogs(view?.device.history || [], filter, onlyErrors);
-  $: samples = (view?.device.history || [])
-    .filter((l) => l.response)
-    .map((l) => l.response!.telemetry)
-    .slice(-100);
-  $: historyPlot = plot(
-    samples.map((t) => t.pulse_us),
-    500,
-    2500,
-  );
-  $: frequencyPlot = plot(
-    samples.map((t) => t.config.frequency),
-    0,
-    400,
-  );
-  $: dutyPlot = plot(
-    samples.map((t) => t.duty_percent),
-    0,
-    100,
-  );
-  $: stateNames = [
-    'Boot',
-    'Disarmed',
-    'Arming',
-    'Ready',
-    'Running',
-    'Calibrating',
-    'Fault',
-    'EmergencyStop',
-  ];
-  $: statePlot = plot(
-    samples.map((t) => stateNames.indexOf(t.state)),
-    0,
-    7,
-  );
-  function mountDialog(node: HTMLDialogElement) {
-    node.showModal();
-    return {
-      destroy() {
-        node.close();
-      },
-    };
+  $: commandPercent = telemetry
+    ? Math.max(
+        0,
+        Math.min(
+          100,
+          Math.round(
+            ((telemetry.pulse_us -
+              (telemetry.config.mode === 'Unidirectional'
+                ? telemetry.config.min
+                : telemetry.config.neutral)) /
+              Math.max(
+                1,
+                telemetry.config.test_max -
+                  (telemetry.config.mode === 'Unidirectional'
+                    ? telemetry.config.min
+                    : telemetry.config.neutral),
+              )) *
+              100,
+          ),
+        ),
+      )
+    : 0;
+  $: entries = filteredLogs(view?.device.history || [], filter, errorsOnly);
+  let loadedProfile = '',
+    baseline: Config = { ...defaultConfig },
+    lastDraft: Config = { ...defaultConfig };
+  let inspection: { valid: boolean; issues: string[]; review?: Review | null } = {
+      valid: false,
+      issues: ['Checking configuration…'],
+    },
+    diagnostic = 'signal',
+    simulationExtended = false;
+  let inspectGeneration = 0;
+  $: acknowledged = !!telemetry?.config.selected && equalConfig(form, telemetry.config);
+  $: modified = !equalConfig(form, baseline);
+  function equalConfig(a: Config, b: Config) {
+    return Object.keys(a)
+      .filter((k) => k !== 'selected')
+      .every((k) => a[k as keyof Config] === b[k as keyof Config]);
   }
-  function emergencyKey(event: KeyboardEvent) {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      confirmation = null;
-      if (connected) void stop();
+  async function inspect() {
+    const generation = ++inspectGeneration;
+    if (
+      Object.values(form).some(
+        (v) => typeof v === 'number' && (!Number.isFinite(v) || !Number.isInteger(v)),
+      )
+    ) {
+      inspection = { valid: false, issues: ['Enter whole numbers in every numeric parameter.'] };
+      return;
+    }
+    try {
+      const result = await invoke<typeof inspection>('workflow_inspect', {
+        config: form,
+        simulationExtended,
+        review,
+      });
+      if (generation === inspectGeneration) {
+        inspection = result;
+        if (result.review)
+          review = {
+            ...review,
+            signal_verified: result.review.signal_verified,
+            stop_verified: result.review.stop_verified,
+            arming_verified: result.review.arming_verified,
+          };
+      }
+    } catch (e) {
+      if (generation === inspectGeneration)
+        inspection = { valid: false, issues: [friendlyError(e)] };
     }
   }
-  async function call<T = void>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+  function populate(p: Profile) {
+    form = { ...p.config };
+    baseline = { ...form };
+    lastDraft = { ...form };
+    name = p.name;
+    review = { ...newReview(), ...p.review, battery: p.review?.battery ?? p.battery ?? null };
+
+    void inspect();
+  }
+  async function recordDiagnostic() {
+    ++inspectGeneration;
     try {
-      return await invoke<T>(name, args);
+      review = await call<Review>('workflow_record', { config: form, review, kind: diagnostic });
+      notice = 'Diagnostic recorded. This is operator evidence, not a sensor measurement.';
+    } catch {}
+  }
+  async function call<T = void>(method: string, args: Record<string, unknown> = {}): Promise<T> {
+    try {
+      return await invoke<T>(method, args);
     } catch (e) {
-      error = String(e);
+      technicalError = String(e);
+      error = friendlyError(e);
       throw e;
     }
   }
@@ -122,997 +167,1416 @@
     if (polling) return;
     polling = true;
     try {
-      const next = await invoke<View>('snapshot');
-      view = next;
-      if (!loaded) {
-        form = { ...(next.device.telemetry?.config || defaultConfig) };
-        designer = JSON.stringify(next.templates[0], null, 2);
-        profileText = JSON.stringify(next.profiles[0], null, 2);
-        loaded = true;
+      view = await invoke<View>('snapshot');
+      if (view.selected_profile && !loadedProfile && view.workflow.setup_complete) {
+        const p = view.profiles.find((p) => p.name === view?.selected_profile);
+        if (p) {
+          loadedProfile = p.name;
+          selectedProfile = String(view.profiles.indexOf(p));
+          populate(p);
+        }
       }
-      if (next.device.error && next.device.error !== lastError) {
-        lastError = next.device.error;
-        error = lastError;
+      if (view.workflow.setup_complete && notice === 'Checking the installed firmware…')
+        notice = '';
+      if (view.device.error && view.device.error !== lastError) {
+        lastError = view.device.error;
+        technicalError = lastError;
+        error = friendlyError(lastError);
       }
     } catch (e) {
-      error = `Desktop backend unavailable. Launch with cargo xtask dev. ${e}`;
+      technicalError = String(e);
+      error =
+        'The desktop connection is unavailable. Start the app with cargo xtask dev, then try again.';
     } finally {
       polling = false;
     }
   }
   async function scan() {
-    ports = await call<Port[]>('ports');
+    try {
+      ports = await call<Port[]>('ports');
+      const likely = compatiblePorts(ports);
+      if (likely.length === 1 && !connected && !target.startsWith('simulator'))
+        target = likely[0].name;
+    } catch {
+      /* explanatory error already shown */
+    }
   }
   onMount(() => {
     void refresh();
-    void scan().catch(() => {});
+    void inspect();
+    void scan();
     const poll = setInterval(() => void refresh(), 400);
-    const scanTimer = setInterval(() => void scan().catch(() => {}), 5000);
-    const visibility = () => {
+    const scanTimer = setInterval(() => void scan(), 5000);
+    const hidden = () => {
       if (document.hidden && connected) void invoke('emergency_stop').catch(() => {});
     };
-    document.addEventListener('visibilitychange', visibility);
+    document.addEventListener('visibilitychange', hidden);
     return () => {
       clearInterval(poll);
       clearInterval(scanTimer);
-      document.removeEventListener('visibilitychange', visibility);
+      document.removeEventListener('visibilitychange', hidden);
     };
   });
+  function dialog(node: HTMLDialogElement) {
+    node.showModal();
+    return {
+      destroy() {
+        node.close();
+      },
+    };
+  }
   function ask(title: string, body: string, action: () => Promise<void>, physical = false) {
     consent = false;
-    batterySafe = false;
-    confirmation = { title, body, action, physical };
+    powerDisconnected = false;
+    modal = { title, body, action, physical };
   }
   async function accept() {
-    if (!confirmation || !consent || (confirmation.physical && !batterySafe)) return;
-    const action = confirmation.action;
-    confirmation = null;
+    if (!modal || !consent || (modal.physical && !powerDisconnected)) return;
+    const action = modal.action;
+    modal = null;
+    pending = true;
     try {
       await action();
       await refresh();
     } catch {
-      /* call() displays the error */
+      /* error shown */
+    } finally {
+      pending = false;
     }
   }
-  async function connect() {
-    const action = async () => {
-      await call('connect', { target, authorized: true });
-      notice = 'Connecting and performing protocol handshake…';
-    };
-    if (target.startsWith('simulator')) await action();
-    else
-      ask(
-        'Connect physical ESP32',
-        'Opening the serial port can reset the board. Secure the unloaded motor, remove the propeller, and disconnect ESC battery power.',
-        action,
-        true,
-      );
-  }
-  async function esc(type: string, args?: unknown, authorize = false) {
-    const command = { type: 'esc', args: args === undefined ? { type } : { type, args } };
-    const action = async () => {
-      await call('operation', { command, authorized: true });
-    };
-    if (authorize)
-      ask(
-        'Authorize ESC command',
-        `${type.toUpperCase()} ${args === undefined ? '' : JSON.stringify(args)}. Commanded values are hypotheses. Confirm the bench is safe for possible movement and the physical battery disconnect is accessible.`,
-        action,
-      );
-    else await call('operation', { command, authorized: false });
+  async function navigate(next: WorkflowStep) {
+    try {
+      if (step === 'run' && next !== 'run') percent = 0;
+      await call('workflow_navigate', { step: next });
+      notice = '';
+      error = '';
+      await refresh();
+    } catch {}
   }
   async function stop() {
+    modal = null;
+    percent = 0;
     try {
       await call('emergency_stop');
-      notice = 'STOP requested. Disconnect battery independently if there is unexpected motion.';
+      notice =
+        'STOP requested. Physical rotation is not measured. Disconnect the battery to independently remove power.';
     } catch {}
     await refresh();
   }
-  function apply() {
-    ask(
-      'Apply runtime configuration',
-      'This selects the startup profile. Any extension beyond the conservative restricted range needs your explicit acceptance here. Device must be Disarmed with signal OFF. Arming pulse can cause motion.',
-      async () => {
-        await call('operation', {
-          command: { type: 'configure', args: { config: form, confirm_extended_range: true } },
-          authorized: true,
-        });
-      },
-    );
+  function key(event: KeyboardEvent) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      modal = null;
+      if (connected) void stop();
+    }
   }
-  function job(action: string) {
-    const run = async () => {
-      await call('firmware_job', {
-        request: {
-          action,
-          port: target,
-          authorized: true,
-          physically_safe: true,
-          image,
-          expected_version: expectedVersion,
-        },
-      });
+  function connect() {
+    if (!target) return;
+    const action = async () => {
+      await call('connect', { target, authorized: true });
+
+      void inspect();
+      notice = 'Checking the installed firmware…';
     };
-    if (['build', 'clean'].includes(action)) {
-      void run().catch(() => {});
-    } else
+    if (target.startsWith('simulator')) void action().catch(() => {});
+    else
       ask(
-        action === 'reset' ? 'Reset physical board' : 'Authorize firmware deployment',
-        `Port: ${target}. Expected firmware: ${expectedVersion}. This workflow stops/disarms a connected device, releases serial, ${action === 'build_flash' ? 'builds and ' : ''}${action === 'reset' ? 'resets' : 'flashes'} the selected original ESP32, then reconnects and verifies its protocol/version. No automatic arming.`,
-        run,
+        'Connect your controller',
+        'Opening the USB connection can reset the board. Secure the unloaded motor and disconnect motor battery power before continuing.',
+        action,
         true,
       );
   }
-  async function chooseImage() {
-    image = await call<string | null>('choose_image');
+  function practice() {
+    target = 'simulator';
+    connect();
   }
-  async function startExperiment(experiment: Experiment) {
+  function install() {
     ask(
-      'Preview & authorize experiment',
-      `${experiment.name}\n\n${experiment.objective}\n\nPreconditions:\n${experiment.preconditions.join('\n')}\n\nComplete procedure:\n${JSON.stringify(experiment.steps, null, 2)}\n\nExpected: ${experiment.expected}\n\nThis may apply PWM and move the motor. Physical arming and calibration still require separate confirmations.`,
+      'Install controller firmware',
+      `Install the laboratory firmware on ${target}. The app will build it, install it, reconnect, and check compatibility. Motor control will remain disabled.`,
       async () => {
-        await call('start_experiment', { experiment, authorized: true });
+        await call('firmware_job', {
+          request: {
+            action: 'build_flash',
+            port: target,
+            authorized: true,
+            physically_safe: true,
+            image: null,
+            expected_version: '0.2.0',
+          },
+        });
       },
+      true,
     );
   }
-  async function resume() {
-    if (view?.device.experiment.confirm_armed || view?.device.experiment.calibration)
-      ask(
-        view.device.experiment.calibration
-          ? 'Authorize throttle calibration'
-          : 'Confirm physically observed arming',
-        view.device.experiment.waiting || '',
-        async () => {
-          await call('resume_experiment', { actual, beeps, authorized: true });
-          actual = '';
-          beeps = '';
-        },
-      );
-    else {
-      await call('resume_experiment', { actual, beeps, authorized: false });
-      actual = '';
-      beeps = '';
+  async function edit(settings = false) {
+    if (settings) {
+      review = retainEvidence(lastDraft, form, review);
+      lastDraft = { ...form };
+      void inspect();
     }
+    if (workflow?.configure_complete) await call('workflow_edit');
   }
-  async function saveDesigner() {
+  async function apply() {
+    pending = true;
     try {
-      const experiment = JSON.parse(designer);
-      await call('validate_experiment', { experiment });
-      await call('save_experiment', { experiment });
-      notice = 'Experiment saved as a new local revision.';
+      await call(simulationExtended && simulated ? 'workflow_simulation_apply' : 'workflow_apply', {
+        config: form,
+      });
+
+      notice = 'Settings accepted. Motor control is still disabled.';
       await refresh();
-    } catch (e) {
-      error = String(e);
+    } catch {
+    } finally {
+      pending = false;
     }
   }
-  async function runDesigner() {
+  async function save(draft = false) {
+    pending = true;
     try {
-      const e = JSON.parse(designer);
-      await call('validate_experiment', { experiment: e });
-      await startExperiment(e);
-    } catch (e) {
-      error = String(e);
-    }
-  }
-  async function saveProfile() {
-    try {
-      const profile = JSON.parse(profileText) as Profile;
-      await call('save_profile', { profile });
-      notice = 'Profile saved as a new revision; previous evidence retained.';
+      await call(draft ? 'workflow_draft' : 'workflow_save', { name, config: form, review });
+      baseline = { ...form };
+      loadedProfile = name;
+
+      localStorage.setItem('motor-profile-name', name);
+      notice = draft
+        ? 'Draft saved. Run remains locked until diagnostics are complete.'
+        : simulated
+          ? 'Practice profile saved. This does not verify physical hardware.'
+          : 'Profile saved for this controller and these reviewed settings.';
       await refresh();
-    } catch (e) {
-      error = String(e);
+      selectedProfile = String(view?.profiles.findIndex((p) => p.name === name) ?? -1);
+    } catch {
+    } finally {
+      pending = false;
     }
   }
-  function useProfile(p: Profile) {
-    form = { ...p.config };
-    profileName = p.name;
-    page = 'Laboratory';
-    notice = 'Profile loaded into editor. Apply explicitly; nothing was sent to the device.';
+  async function loadProfile() {
+    const p = view?.profiles[Number(selectedProfile)];
+    if (!p) return;
+    try {
+      const selected = await call<Profile>('workflow_select', { name: p.name });
+      populate(selected);
+      loadedProfile = p.name;
+      notice = 'Saved settings loaded. Apply the draft; only applicable evidence can qualify Run.';
+      await refresh();
+    } catch {}
   }
-  async function exportLogs(csv = false) {
-    const text = await call<string>('export_logs', { csv });
-    download(
-      csv ? 'laboratory.csv' : 'laboratory.json',
-      text,
-      csv ? 'text/csv' : 'application/json',
+  async function control(type: string, extra: Record<string, unknown> = {}, authorized = false) {
+    try {
+      await call('workflow_control', { action: { type, ...extra }, authorized });
+      await refresh();
+    } catch {}
+  }
+  function enable() {
+    ask(
+      simulated ? 'Enable practice controls' : 'Enable motor control',
+      'This starts the configured ESC startup signal and may move a motor. Confirm this is the same ESC, motor and wiring as the saved verification. Secure the unloaded motor, remove the propeller, and keep the physical battery disconnect accessible. You must separately confirm observed ESC arming before setting a command.',
+      async () => control('enable', {}, true),
     );
   }
-  function download(name: string, text: string, type = 'application/json') {
-    const url = URL.createObjectURL(new Blob([text], { type }));
+  function confirmArmed() {
+    ask(
+      simulated ? 'Confirm simulated arming' : 'Confirm physically observed ESC arming',
+      'Confirm only if you observed the expected ESC arming response. Elapsed time, silence, or a software indicator does not prove physical arming.',
+      async () => control('confirm_armed', {}, true),
+    );
+  }
+  function sendCommand() {
+    ask(
+      simulated ? 'Apply practice command' : 'Apply motor command',
+      `Request ${percent}% of the reviewed restricted test range. This is a command, not measured motor speed. It does not extend the existing limits.`,
+      async () => control('set_command', { percent }, true),
+    );
+  }
+  function download(filename: string, text: string, csv = false) {
+    const url = URL.createObjectURL(
+      new Blob([text], { type: csv ? 'text/csv' : 'application/json' }),
+    );
     const a = document.createElement('a');
     a.href = url;
-    a.download = name;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
   }
-  async function importText(event: Event, kind: 'profile' | 'experiment') {
+  async function exportLogs(csv = false) {
+    try {
+      download(
+        csv ? 'motor-bench.csv' : 'motor-bench.json',
+        await call<string>('export_logs', { csv }),
+        csv,
+      );
+    } catch {}
+  }
+  async function exportDiagnostics() {
+    try {
+      const report = JSON.parse(await call<string>('export_logs', { csv: false }));
+      download(
+        'motor-diagnostics.json',
+        JSON.stringify(
+          {
+            exported_at: new Date().toISOString(),
+            signal_values:
+              'Firmware-reported commands and calculated timing; not physical measurements',
+            draft: form,
+            effective_draft_arming_us:
+              form.arming_pulse ?? (form.mode === 'Unidirectional' ? form.min : form.neutral),
+            operator_observation: {
+              captured_at: new Date().toISOString(),
+              observation: review.observation,
+              notes: review.observations,
+              source: 'operator; not sensor data',
+            },
+            report,
+          },
+          null,
+          2,
+        ),
+      );
+    } catch {}
+  }
+  async function importProfile(event: Event) {
     const file = (event.target as HTMLInputElement).files?.[0];
     if (!file) return;
-    const text = await file.text();
-    if (kind === 'profile') {
-      profileText = text;
-    } else designer = text;
-    notice = 'Imported into editor. Validate and save before use.';
+    try {
+      const p = JSON.parse(await file.text()) as Profile;
+      await call('save_profile', { profile: p });
+      await refresh();
+      notice = 'Profile imported as a new revision. Select it to review the settings.';
+    } catch {
+      error =
+        'That profile could not be imported. Select a valid laboratory profile file; see Diagnostics for details.';
+    }
   }
-  function toggleTheme() {
-    theme = theme === 'dark' ? 'light' : 'dark';
-    localStorage.setItem('theme', theme);
-  }
-  async function consoleSend() {
+  function runGuide(e: Experiment) {
     ask(
-      'Review serial command',
-      `${commandLine}\nEvery movement, physical arming confirmation, range confirmation and calibration confirmation requires deliberate operator approval. STOP remains immediately available.`,
+      'Review bench procedure',
+      `${e.name}\n${e.objective}\n\n${e.preconditions.join('\n')}\n\n${e.steps.map((s, i) => `${i + 1}. ${stepDescription(s)}`).join('\n')}\n\n${e.expected}\n\nNo step proves physical arming. Calibration has another separate authorization.`,
       async () => {
-        await call('console', { line: commandLine, authorized: true });
-        commandLine = '';
+        await call('start_experiment', { experiment: e, authorized: true });
       },
     );
   }
+  function addStep() {
+    const s: Record<string, unknown> = { type: stepType };
+    if (stepType === 'wait') s.ms = stepValue;
+    if (stepType === 'set_pulse') s.us = stepValue;
+    if (stepType === 'ramp') {
+      s.target_us = stepValue;
+      s.duration_ms = form.ramp_duration_ms;
+    }
+    if (stepType === 'confirm_armed') {
+      s.type = 'confirm';
+      s.confirm_armed = true;
+      s.prompt = 'Confirm only after physically observing ESC arming; elapsed time is not proof.';
+    }
+    if (stepType === 'confirm' || stepType === 'observe')
+      s.prompt = 'Record your observation before continuing.';
+    customSteps = [...customSteps, s];
+  }
+  async function saveProcedure() {
+    try {
+      const experiment = {
+        name: customName,
+        objective: 'Operator-designed unloaded bench diagnostic',
+        preconditions: ['Review the full procedure and secure unloaded mechanics.'],
+        expected: 'Record observations; no behavior is assumed.',
+        steps: [{ type: 'configure', config: form }, ...customSteps],
+      };
+      await call('save_experiment', { experiment });
+      notice = 'Diagnostic procedure saved.';
+      await refresh();
+    } catch {}
+  }
+  async function resume() {
+    const action = async () => {
+      await call('resume_experiment', { actual, beeps, authorized: true });
+      actual = '';
+      beeps = '';
+    };
+    if (view?.device.experiment.confirm_armed || view?.device.experiment.calibration)
+      ask(
+        view.device.experiment.calibration
+          ? 'Authorize high-throttle calibration'
+          : 'Confirm observed arming',
+        view.device.experiment.waiting || '',
+        action,
+      );
+    else
+      try {
+        await action();
+      } catch {}
+  }
 </script>
 
-<svelte:window onkeydown={emergencyKey} />
-<div class="app" data-theme={theme}>
-  <aside class="sidebar">
-    <div class="brand">
-      <div class="brand-icon">N<span>↗</span></div>
-      <div>NATHAN<span>ENGINEERING LABORATORY</span></div>
-    </div>
-    <div class="workspace-label">WORKSPACE <span>V0.2</span></div>
-    <nav aria-label="Main navigation">
-      {#each pages as item, i}<button class:active={page === item} onclick={() => (page = item)}
-          ><span class="nav-icon">{['⌁', '▣', '↥', '⊞', '⌘', '▤', '≡'][i]}</span
-          >{item}{#if item === 'Devices'}<span class="nav-count">{ports.length}</span>{/if}</button
-        >{/each}
-    </nav>
-    <div class="sidebar-bottom">
-      <div class="hardware-outline">◇</div>
-      <b>Original ESP32 · Xtensa</b>
-      <p>USB serial / Hardware LEDC</p>
+<svelte:window onkeydown={key} />
+<div class="app" data-theme={theme} data-step={step}>
+  <header class="topbar">
+    <button class="brand" onclick={() => void navigate('setup')} aria-label="Nathan home"
+      ><span class="brand-mark">N<span>↗</span></span><span
+        >NATHAN<small>ROCKET ENGINE LABORATORY</small></span
+      ></button
+    >
+    <div class="top-actions">
       <button
-        class="subtle"
-        onclick={async () => {
-          health = await call('doctor');
-          page = 'Devices';
-        }}>Environment doctor ↗</button
-      ><button class="subtle" onclick={toggleTheme}
-        >◐ {theme === 'dark' ? 'Light' : 'Dark'} appearance</button
-      >
+        class="theme-button"
+        onclick={() => {
+          theme = theme === 'dark' ? 'light' : 'dark';
+          localStorage.setItem('theme', theme);
+        }}
+        aria-label="Toggle color theme">◐</button
+      ><button class="stop-button" onclick={stop}>■ STOP <kbd>Esc</kbd></button>
     </div>
-  </aside>
-  <div class="workspace">
-    <header>
-      <div class="breadcrumb">Workspace <span>/</span> <b>{page}</b></div>
-      <div class="header-actions">
-        <span class="connection-dot" class:online={connected}></span><span
-          >{connected
-            ? simulation
-              ? 'Simulator online'
-              : 'Device connected'
-            : 'No device connected'}</span
-        ><button class="emergency" onclick={stop}>■ EMERGENCY STOP <kbd>Esc</kbd></button>
-      </div>
-    </header>
-    <main>
-      <div class="page-title">
+  </header>
+  <nav class="steps" aria-label="Setup workflow">
+    {#each [{ key: 'setup', label: 'Setup', hint: 'Connect your controller' }, { key: 'configure', label: 'Configure', hint: 'Prepare your motor bench' }, { key: 'run', label: 'Run', hint: 'Control with confidence' }] as item, i}<button
+        class:current={step === item.key}
+        class:complete={i === 0
+          ? workflow?.setup_complete
+          : i === 1
+            ? workflow?.configure_complete
+            : false}
+        aria-current={step === item.key ? 'step' : undefined}
+        disabled={(i === 1 && !workflow?.setup_complete) ||
+          (i === 2 && !workflow?.configure_complete)}
+        onclick={() => void navigate(item.key as WorkflowStep)}
+        ><span class="step-number">{i + 1}</span><span
+          ><b>{item.label}</b><small>{item.hint}</small></span
+        ></button
+      >{/each}
+  </nav>
+  <main>
+    {#if simulated}<div class="practice-banner">
+        <span>◌</span><b>Practice mode</b><span
+          >No hardware is connected. Simulated results do not verify a physical motor.</span
+        >
+      </div>{/if}
+    {#if error}<div class="message error" role="alert">
         <div>
-          <div class="eyebrow">ESC DEVELOPMENT & DIAGNOSTICS</div>
-          <h1>
-            {page === 'Laboratory'
-              ? 'ESC laboratory'
-              : page === 'Devices'
-                ? 'Device management'
-                : page === 'Firmware'
-                  ? 'Firmware deployment'
-                  : page === 'Experiments'
-                    ? 'Guided experiments'
-                    : page === 'Designer'
-                      ? 'Experiment designer'
-                      : page === 'Profiles'
-                        ? 'ESC profiles'
-                        : 'Logs & telemetry'}
-          </h1>
+          <b>Something needs attention</b>
+          <p>{error}</p>
+        </div>
+        <button onclick={() => (error = '')} aria-label="Dismiss error">×</button>
+      </div>{/if}
+    {#if notice}<div class="message notice" role="status">
+        <p>{notice}</p>
+        <button onclick={() => (notice = '')} aria-label="Dismiss message">×</button>
+      </div>{/if}
+    {#if step === 'setup'}
+      <div class="intro">
+        <div class="eyebrow">STEP 1 OF 3</div>
+        <h1>Let’s connect your controller.</h1>
+        <p>
+          Plug the ESP32 into your computer with a USB data cable.<br />Leave the motor’s battery
+          disconnected for now.
+        </p>
+      </div>
+      <div class="setup-layout">
+        <div
+          class="connection-art"
+          aria-label="ESP32 controller connected to a laptop over USB"
+          role="img"
+        >
+          <svg viewBox="0 0 470 330"
+            ><defs
+              ><linearGradient id="board" x2="1" y2="1"
+                ><stop stop-color="#247f6b" /><stop
+                  offset="1"
+                  stop-color="#154b43"
+                /></linearGradient
+              ></defs
+            ><ellipse cx="244" cy="281" rx="159" ry="15" fill="currentColor" opacity=".04" /><path
+              d="M39 103h91v61H39z"
+              rx="7"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="3"
+              opacity=".35"
+            /><path
+              d="M28 175h113M77 165v10"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="3"
+              opacity=".35"
+            /><path
+              d="M130 135h35q15 0 15 18v49q0 19 25 19h24"
+              fill="none"
+              stroke="var(--accent)"
+              stroke-width="5"
+              stroke-linecap="round"
+            /><rect
+              x="226"
+              y="58"
+              width="139"
+              height="204"
+              rx="12"
+              fill="url(#board)"
+              stroke="#4da88f"
+              stroke-width="2"
+            /><rect x="239" y="77" width="111" height="115" rx="5" fill="#b3c3bf" /><rect
+              x="250"
+              y="91"
+              width="89"
+              height="88"
+              rx="3"
+              fill="#485658"
+            /><path
+              d="M260 108h67M260 116h40M260 145h57M260 153h67"
+              stroke="#a7bab4"
+              stroke-width="2"
+              opacity=".5"
+            /><rect
+              x="274"
+              y="220"
+              width="42"
+              height="35"
+              rx="5"
+              fill="#a7bab4"
+              stroke="#d3e1d9"
+            /><rect
+              x="280"
+              y="233"
+              width="30"
+              height="11"
+              rx="2"
+              fill="#354545"
+            />{#each Array(10) as _, i}<path
+                d={`M217 ${82 + i * 16}h10M365 ${82 + i * 16}h10`}
+                stroke="#a9b4a0"
+                stroke-width="5"
+              />{/each}<circle
+              cx="249"
+              cy="210"
+              r="4"
+              fill={connected ? '#76ebbd' : '#687d72'}
+            /><text
+              x="300"
+              y="290"
+              text-anchor="middle"
+              fill="currentColor"
+              font-size="11"
+              font-family="sans-serif"
+              opacity=".6">ESP32 · USB-powered controller</text
+            ></svg
+          >
           <p>
-            {page === 'Laboratory'
-              ? 'Configure, observe, and test with deliberate control.'
-              : 'Nathan Rocket Engine Laboratory · original ESP32 bench workspace'}
+            Motor battery stays disconnected<br /><span
+              >during connection and firmware installation.</span
+            >
           </p>
         </div>
-        <span class="pill" class:sim={simulation}
-          >{connected
-            ? simulation
-              ? 'SIMULATION · NO HARDWARE'
-              : 'PHYSICAL DEVICE'
-            : 'OFFLINE'}</span
-        >
-      </div>
-      {#if error}<div class="banner error" role="alert">
-          <span>{error}</span><button onclick={() => (error = '')} aria-label="Dismiss error"
-            >×</button
-          >
-        </div>{/if}
-      {#if notice}<div class="banner notice" role="status">
-          <span>{notice}</span><button onclick={() => (notice = '')} aria-label="Dismiss notice"
-            >×</button
-          >
-        </div>{/if}
-      <div class="safety-strip">
-        <span>△</span> Unloaded bench testing only. Secure motor · remove propeller · keep battery
-        disconnect accessible. <b>Software STOP does not independently remove power.</b>
-      </div>
-      {#if page === 'Laboratory'}
-        <div class="metrics">
-          <article>
-            <div class="metric-label">COMMANDED PULSE</div>
-            <strong>{telemetry?.pulse_us ?? '—'} <small>µs</small></strong><span
-              >Commanded, not measured</span
-            >
-          </article>
-          <article>
-            <div class="metric-label">PWM FREQUENCY</div>
-            <strong>{telemetry?.config.frequency ?? '—'} <small>Hz</small></strong><span
-              >Period {telemetry?.period_us.toFixed(1) ?? '—'} µs</span
-            >
-          </article>
-          <article>
-            <div class="metric-label">OUTPUT DUTY</div>
-            <strong>{telemetry?.duty_percent.toFixed(3) ?? '—'} <small>%</small></strong><span
-              >{telemetry?.duty_counts ?? 0} / 65,536 hardware ticks</span
-            >
-          </article>
-          <article>
-            <div class="metric-label">ESC STATE</div>
-            <strong class="state-value">{telemetry?.state ?? 'Offline'}</strong><span
-              >{telemetry?.signal ? 'Signal enabled' : 'Signal disabled'} · physical arming unmeasured</span
-            >
-          </article>
-        </div>
-        <div class="lab-grid">
-          <section class="panel">
-            <div class="panel-heading">
-              <h2>Runtime configuration</h2>
-              <span class="tag">EXPERIMENTAL PROFILE</span>
-            </div>
-            <div class="profile-name">
-              {profileName}<small
-                >Defaults are hypotheses, not verified WANGCL specifications.</small
-              >
-            </div>
-            <div class="form-grid">
-              <label
-                >ESC mode<select bind:value={form.mode}
-                  ><option>Unidirectional</option><option>Bidirectional</option></select
-                ></label
-              ><label
-                >PWM output<select bind:value={form.output_pin}
-                  ><option value={25}>GPIO25 · LEDC</option></select
-                ></label
-              >
-              <label>Frequency <em>Hz</em><input type="number" bind:value={form.frequency} /></label
-              ><label>Minimum pulse <em>µs</em><input type="number" bind:value={form.min} /></label
-              ><label>Maximum pulse <em>µs</em><input type="number" bind:value={form.max} /></label
-              ><label
-                >Neutral pulse <em>µs</em><input type="number" bind:value={form.neutral} /></label
-              ><label
-                >Test range minimum <em>µs</em><input
-                  type="number"
-                  bind:value={form.test_min}
-                /></label
-              ><label
-                >Test range maximum <em>µs</em><input
-                  type="number"
-                  bind:value={form.test_max}
-                /></label
-              ><label
-                >Arming pulse <em>µs · blank = stop</em><input
-                  type="number"
-                  value={form.arming_pulse ?? ''}
-                  oninput={(e) =>
-                    (form.arming_pulse =
-                      e.currentTarget.value === '' ? null : Number(e.currentTarget.value))}
-                /></label
-              ><label
-                >Arming dwell <em>ms</em><input
-                  type="number"
-                  bind:value={form.arming_duration_ms}
-                /></label
-              ><label
-                >Ramp duration <em>ms</em><input
-                  type="number"
-                  bind:value={form.ramp_duration_ms}
-                /></label
-              ><label
-                >Ramp step <em>µs</em><input type="number" bind:value={form.ramp_step_us} /></label
-              ><label
-                >Heartbeat timeout <em>ms</em><input
-                  type="number"
-                  bind:value={form.heartbeat_ms}
-                /></label
-              >
-            </div>
-            <div class="panel-footer">
-              <button onclick={() => (form = { ...config })}>Read device values</button><button
-                class="primary"
-                disabled={!connected || telemetry?.state !== 'Disarmed' || telemetry?.signal}
-                onclick={apply}>Apply configuration ↗</button
-              >
-            </div>
-            <p class="hint">
-              Disarm and disable signal before editing hardware parameters. GPIO25 is the supported
-              pin for this firmware.
-            </p>
-          </section>
-          <div class="right-stack">
-            <section class="panel">
-              <div class="panel-heading">
-                <h2>PWM signal preview</h2>
-                <span class="tag teal">COMMANDED</span>
-              </div>
-              <div class="wave-label">
-                <span
-                  >{telemetry?.signal
-                    ? '3.3 V logic hypothesis'
-                    : 'Signal OFF · constant low'}</span
-                ><span>{telemetry?.config.frequency ?? 50} Hz · 16-bit</span>
-              </div>
-              <div class="wave">
-                <svg viewBox="0 0 1000 88" role="img" aria-label="Commanded PWM waveform"
-                  ><defs
-                    ><pattern id="grid" width="50" height="22" patternUnits="userSpaceOnUse"
-                      ><path
-                        d="M 50 0 L 0 0 0 22"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="0.6"
-                      /></pattern
-                    ></defs
-                  ><rect width="1000" height="88" fill="url(#grid)" /><polyline
-                    points={waveform(
-                      telemetry?.signal ?? false,
-                      telemetry?.pulse_us ?? 1000,
-                      telemetry?.period_us ?? 20000,
-                    )}
-                    fill="none"
-                    stroke="var(--accent)"
-                    stroke-width="3"
-                  /></svg
-                >
-              </div>
-              <div class="wave-label">
-                <span>0 µs</span><span>{telemetry?.period_us.toFixed(0) ?? 20000} µs</span>
-              </div>
-              <p class="hint">
-                No physical sensors attached. Verify voltage, timing and jitter with a logic
-                analyser.
-              </p>
-            </section>
-            <section class="panel">
-              <div class="panel-heading">
-                <h2>Operator controls</h2>
-                <span class="status-text">{connected ? '● ONLINE' : '○ OFFLINE'}</span>
-              </div>
-              <div class="controls">
-                <button disabled={!connected} onclick={() => void esc('arm', undefined, true)}
-                  >ARM at configured pulse</button
-                ><button
-                  disabled={!connected || telemetry?.state !== 'Arming'}
-                  onclick={() => void esc('confirm_armed', undefined, true)}
-                  >Confirm physically armed</button
-                ><button disabled={!connected} onclick={() => void esc('disarm')}>Disarm</button
-                ><button disabled={!connected} onclick={() => void esc('signal', false)}
-                  >Signal OFF</button
-                >
-              </div>
-              <div class="pulse-control">
-                <label
-                  >Restricted command <em>µs</em><input type="number" bind:value={pulse} /></label
-                ><button
-                  disabled={!connected}
-                  class="primary"
-                  onclick={() => void esc('pwm', pulse, true)}>Set pulse</button
-                ><button
-                  disabled={!connected}
-                  onclick={() => void esc('ramp', [pulse, form.ramp_duration_ms], true)}
-                  >Ramp</button
-                >
-              </div>
-              <div class="watchdog">
-                <span class="connection-dot" class:online={view?.device.heartbeat}></span><b
-                  >Heartbeat {view?.device.heartbeat ? 'enabled' : 'paused'}</b
-                ><span>{telemetry?.watchdog_remaining_ms ?? '—'} ms remaining</span><button
-                  disabled={!connected}
-                  onclick={() => void call('heartbeat', { enabled: !view?.device.heartbeat })}
-                  >{view?.device.heartbeat ? 'Pause' : 'Enable'}</button
-                >
-              </div>
-              <p class="hint">
-                Heartbeat stops if this UI stops polling. Never use elapsed dwell alone as evidence
-                of physical arming.
-              </p>
-            </section>
-            <section class="panel compact">
-              <div class="panel-heading"><h2>Session information</h2></div>
-              <div class="key-values">
-                <span>Last acknowledged request</span><b>#{view?.device.last_ack ?? '—'}</b>
-                <span>Last operator command</span><b>{view?.device.last_command ?? '—'}</b><span
-                  >Protocol</span
-                ><b>v{view?.device.device?.protocol_version ?? '—'}</b><span>Restricted range</span
-                ><b>{config.test_min}–{config.test_max} µs</b><span>Firmware</span><b
-                  >{view?.device.device?.firmware_version ?? 'Not connected'}</b
-                >
-              </div>
-            </section>
+        <section class="setup-actions" aria-label="Controller setup">
+          <div class="section-title">
+            <h2>Your controller</h2>
+            <button class="text-button" onclick={scan}>↻ Refresh</button>
           </div>
-        </div>
-      {:else if page === 'Devices'}
-        <div class="two-grid">
-          <section class="panel">
-            <div class="panel-heading">
-              <h2>Connect a device</h2>
-              <button onclick={scan}>Rescan ↻</button>
-            </div>
-            <label
-              >USB serial port or simulator<select bind:value={target}
-                ><option value="simulator">Simulator · protocol v1 · no hardware</option><option
-                  value="simulator-mismatch">Simulator · incompatible protocol</option
-                ><option value="simulator-errors">Simulator · injected command errors</option
-                >{#each ports as p}<option value={p.name}
-                    >{p.name} · {p.label}{p.likely_esp32 ? ' · likely ESP32' : ''}</option
+          {#if candidates.length}<label
+              >ESP32 device<select bind:value={target} disabled={connected || busy}
+                >{#each candidates as p}<option value={p.name}>{p.label} — {p.name}</option
                   >{/each}</select
               ></label
-            ><label
-              >Manual serial path<input
-                bind:value={target}
-                placeholder="/dev/cu.usbserial-…"
-              /></label
-            >
-            <div class="button-row">
-              <button class="primary" onclick={connect}>Connect & handshake</button><button
-                onclick={() => void call('disconnect')}>Disconnect</button
-              >
-            </div>
-            <div class="connection-detail">
-              <b>115200 baud · 8 data bits · no parity · 1 stop bit</b>
-              <p>
-                Automatic discovery enumerates ports without opening them. A physical connection
-                requires explicit permission because serial control lines can reset some boards.
-              </p>
-            </div>
-          </section>
-          <section class="panel">
-            <div class="panel-heading"><h2>Device capabilities</h2></div>
-            {#if view?.device.device}<div class="key-values">
-                {#each Object.entries(view.device.device) as [key, value]}<span
-                    >{key.replaceAll('_', ' ')}</span
-                  ><b>{Array.isArray(value) ? value.join(', ') : String(value)}</b>{/each}
-              </div>{:else}<div class="empty">
-                Connect a simulator or ESP32 to inspect its handshake.
-              </div>{/if}
-          </section>
-        </div>
-        <section class="panel">
-          <div class="panel-heading">
-            <h2>Environment health</h2>
-            <button onclick={async () => (health = await call('doctor'))}>Run doctor</button>
-          </div>
-          {#each health as h}<div class="health-row">
-              <span class:healthy={h.ready}>{h.ready ? '✓' : '!'}</span><b>{h.name}</b><code
-                >{h.detail}</code
-              >{#if !h.ready}<code>{h.remediation}</code>{/if}
-            </div>{/each}{#if !health.length}<p class="hint">
-              Check native Rust, Node, ESP-RS, SDK prerequisites and macOS development tools.
+            >{:else if !target.startsWith('simulator')}<p class="no-device">
+              No ESP32 USB adapter found yet. Connect the USB cable, then Refresh.
             </p>{/if}
-        </section>
-      {:else if page === 'Firmware'}
-        <section class="panel firmware-hero">
-          <div>
-            <div class="eyebrow">BUILD → FLASH → VERIFY</div>
-            <h2>Deploy with a deliberate safety gate.</h2>
-            <p>
-              Stop and disarm · release serial · locked build · espflash · reconnect · handshake ·
-              verify version · remain disarmed
-            </p>
-          </div>
-          <button class="primary large" disabled={view?.job.busy} onclick={() => job('build_flash')}
-            >↥ Build & Flash</button
-          >
-        </section>
-        <div class="two-grid">
-          <section class="panel">
-            <div class="panel-heading">
-              <h2>Deployment target</h2>
-              <span class="tag">XTENSA ESP32</span>
+          <dl class="setup-status">
+            <div>
+              <dt>Connection</dt>
+              <dd>
+                <i class:online={connected}></i>{connected
+                  ? 'Connected'
+                  : view?.device.connecting
+                    ? 'Connecting…'
+                    : 'Not connected'}
+              </dd>
             </div>
-            <label>Serial port<input bind:value={target} /></label><label
-              >Expected firmware version<input bind:value={expectedVersion} /></label
-            >
-            <div class="button-row">
-              <button disabled={view?.job.busy} onclick={() => job('build')}>Build only</button
-              ><button disabled={view?.job.busy} onclick={() => job('flash_last')}
-                >Flash last successful build</button
+            <div>
+              <dt>Firmware</dt>
+              <dd>
+                {workflow?.setup_complete
+                  ? 'Compatible and ready'
+                  : busy
+                    ? view?.job.phase
+                    : 'Not checked yet'}
+              </dd>
+            </div>
+          </dl>
+          {#if busy}<div class="install-progress" role="status">
+              <span class="spinner"></span><b
+                >{view?.job.phase || 'Checking development environment'}</b
               >
-            </div>
-            <hr />
-            <button onclick={chooseImage}>Select compatible local ELF…</button>
-            <p class="hint">
-              {image ?? '32-bit Xtensa ELF with Nathan protocol v1 marker required.'}
-            </p>
-            <div class="button-row">
-              <button disabled={!image || view?.job.busy} onclick={() => job('flash_image')}
-                >Flash selected image</button
-              ><button disabled={view?.job.busy} onclick={() => job('reset')}>Reset device</button
-              ><button disabled={view?.job.busy} onclick={() => job('clean')}
-                >Clean firmware cache</button
+              <p>Keep USB connected. Motor control remains disabled.</p>
+              <button class="text-button" onclick={() => void call('cancel_job')}
+                >Cancel installation</button
               >
-            </div>
-          </section>
-          <section class="panel">
-            <div class="panel-heading"><h2>Build information</h2></div>
-            <div class="key-values">
-              <span>Status</span><b>{view?.job.status || 'No operation yet'}</b><span
-                >Firmware version</span
-              ><b>{view?.device.device?.firmware_version ?? '0.2.0 expected'}</b><span
-                >Source Git commit</span
-              ><b>{view?.device.device?.git_commit ?? 'Available after handshake'}</b><span
-                >Build timestamp</span
-              ><b>{view?.device.device?.build_timestamp ?? 'Available after handshake'}</b><span
-                >Artifact</span
-              ><b>{view?.job.artifact ?? 'target/xtensa-esp32-espidf/release/esc-lab'}</b>
-            </div>
-            <p class="hint">
-              Launch never flashes or arms. Failed deployment, cancellation or reconnect cannot
-              resume a throttle command. Battery power must remain disconnected during
-              flashing/reset.
-            </p>
-          </section>
-        </div>
-        <section class="panel">
-          <div class="panel-heading">
-            <h2>Compiler & flashing output</h2>
-            <button disabled={!view?.job.busy} onclick={() => void call('cancel_job')}
-              >Cancel operation</button
+            </div>{:else if view?.job.status.startsWith('Failed')}<p class="failure">
+              Installation could not finish. Check the USB cable and open troubleshooting below,
+              then try again.
+            </p>{/if}
+          {#if workflow?.setup_complete}<button
+              class="primary wide"
+              onclick={() => void navigate('configure')}
+              >Continue to Configure <span aria-hidden="true">→</span></button
             >
-          </div>
-          <pre class="terminal">{view?.job.logs.join('\n') ||
-              'Build output will stream here.'}</pre>
-        </section>
-      {:else if page === 'Experiments'}
-        <div class="experiment-layout">
-          <section class="panel guide-list">
-            <div class="panel-heading">
-              <h2>Bench procedures</h2>
-              <span class="tag">10 GUIDES</span>
-            </div>
-            {#each view?.templates || [] as e, i}<button
-                class:chosen={selectedGuide === i}
-                onclick={() => (selectedGuide = i)}
-                ><span>{String(i + 1).padStart(2, '0')}</span>{e.name}</button
-              >{/each}
-          </section>
-          <section class="panel">
-            {#if guide}<div class="panel-heading">
-                <h2>{guide.name}</h2>
-                <span class="tag">OPERATOR LED</span>
-              </div>
-              <p>{guide.objective}</p>
-              <h3>Preconditions</h3>
-              <ul>
-                {#each guide.preconditions as p}<li>{p}</li>{/each}
-              </ul>
-              <h3>Procedure & configured parameters</h3>
-              <ol>
-                {#each guide.steps as s}<li><code>{JSON.stringify(s)}</code></li>{/each}
-              </ol>
-              <h3>Expected behavior</h3>
-              <p>{guide.expected}</p>
-              <div class="button-row">
-                <button
-                  class="primary"
-                  disabled={!connected || view?.device.experiment.active}
-                  onclick={() => void startExperiment(guide!)}>Preview & run experiment</button
-                ><button
-                  onclick={() => {
-                    designer = JSON.stringify(guide, null, 2);
-                    page = 'Designer';
-                  }}>Open in designer</button
-                >
-              </div>{/if}
-          </section>
-        </div>
-        <section class="panel">
-          <div class="panel-heading">
-            <h2>Active run & observations</h2>
-            <button onclick={stop}>Cancel & STOP</button>
-          </div>
-          <p>
-            {view?.device.experiment.active
-              ? `Step ${view.device.experiment.index} · ${view.device.experiment.record?.definition.name}`
-              : 'No experiment running'}
-          </p>
-          {#if view?.device.experiment.waiting}<div class="banner notice">
-              {view.device.experiment.waiting}
-            </div>
-            <label
-              >Actual observations<textarea
-                bind:value={actual}
-                placeholder="Record motion, timing and behavior. Do not fabricate measurements."
-              ></textarea></label
+            <p class="next-hint">
+              {simulated
+                ? 'Practice firmware is ready. No installation needed.'
+                : 'Compatible firmware is already installed. No need to flash again.'}
+            </p>{:else}<button
+              class="primary wide"
+              disabled={!target || target.startsWith('simulator') || busy || pending}
+              onclick={install}>Build & Flash <span aria-hidden="true">→</span></button
+            ><button class="secondary wide" disabled={!target || busy || pending} onclick={connect}
+              >Check installed firmware</button
+            >{/if}
+          {#if !connected}<button class="practice-link" onclick={practice}
+              >No controller handy? Try practice mode →</button
+            >{/if}
+          <details class="disclosure">
+            <summary>Other devices & connection options</summary><label class="check"
+              ><input type="checkbox" bind:checked={allPorts} />Show other serial ports</label
+            ><label>Manual device path<input bind:value={target} /></label><button
+              class="secondary"
+              disabled={busy}
+              onclick={() => void call('disconnect').then(refresh)}>Disconnect</button
             ><label
-              >Audible beep observations<textarea
-                bind:value={beeps}
-                placeholder="Pattern, pitch, count, timing…"
-              ></textarea></label
-            ><button class="primary" onclick={resume}
-              >{view.device.experiment.calibration
-                ? 'Review calibration authorization'
-                : view.device.experiment.confirm_armed
-                  ? 'Review physical arming confirmation'
-                  : 'Record & continue'}</button
-            >{/if}{#if !view?.device.experiment.active && view?.device.experiment.record}<div
-              class="button-row"
-            >
-              <span>Classify observed result:</span
-              >{#each ['pass', 'fail', 'inconclusive'] as outcome}<button
-                  onclick={() => void call('experiment_outcome', { outcome })}>{outcome}</button
-                >{/each}
-            </div>{/if}
+              >Practice scenario<select bind:value={target}
+                ><option value="simulator">Normal practice controller</option><option
+                  value="simulator-mismatch">Incompatible firmware</option
+                ><option value="simulator-errors">Command error simulation</option></select
+              ></label
+            ><button class="secondary" onclick={connect}>Connect selected scenario</button>
+          </details>
         </section>
-        <section class="panel">
-          <div class="panel-heading">
-            <h2>Timestamped results</h2>
-            <button onclick={() => void exportLogs()}>Export session JSON</button>
-          </div>
-          {#each view?.results.slice().reverse() || [] as r}<details>
-              <summary
-                ><span class="tag">{r.simulated ? 'SIMULATED' : 'PHYSICAL'}</span>
-                {r.definition.name} · {r.outcome} · {utc(r.started_ms)}</summary
-              >
-              <pre>{JSON.stringify(r, null, 2)}</pre>
-            </details>{/each}
-        </section>
-      {:else if page === 'Designer'}
-        <section class="panel">
-          <div class="panel-heading">
-            <h2>Typed experiment definition</h2>
-            <span class="tag">JSON · MAX 64 STEPS</span>
-          </div>
-          <p class="hint">
-            configure · enable_pwm · disable_pwm · set_pulse · wait · confirm · observe · ramp ·
-            stop · disarm · calibrate. Waits and ramps are bounded; firmware independently validates
-            every command. Arming confirmation remains an operator step.
-          </p>
-          <textarea
-            class="code-editor"
-            bind:value={designer}
-            spellcheck="false"
-            aria-label="Experiment JSON"
-          ></textarea>
-          <div class="button-row">
-            <button onclick={saveDesigner}>Validate & save new revision</button><button
-              class="primary"
-              disabled={!connected}
-              onclick={runDesigner}>Preview & execute</button
-            ><button onclick={() => download('experiment.json', designer)}>Export JSON</button
-            ><label class="file-button"
-              >Import JSON<input
-                type="file"
-                accept=".json"
-                onchange={(e) => void importText(e, 'experiment')}
+      </div>
+      <details class="disclosure troubleshooting">
+        <summary>Having trouble? Setup troubleshooting</summary>
+        <p>
+          Use a data-capable USB cable and close other serial monitors. If installation cannot
+          connect: with motor battery disconnected, hold BOOT, tap EN, start installation, then
+          release BOOT when it connects.
+        </p>
+        <button
+          class="secondary"
+          onclick={async () => {
+            health = await call('doctor');
+          }}>Check development environment</button
+        >{#each health as h}<div class="health">
+            <b>{h.ready ? '✓' : '!'} {h.name}</b><span>{h.ready ? 'Ready' : h.remediation}</span>
+          </div>{/each}
+        <details>
+          <summary>Show details</summary>
+          <pre>{view?.job.logs.join('\n') ||
+              'Build details appear here when you install firmware.'}</pre>
+        </details>
+      </details>
+    {:else if step === 'configure'}
+      <div class="intro compact-intro">
+        <div class="eyebrow">STEP 2 OF 3</div>
+        <h1>Make it your motor bench.</h1>
+        <p>
+          Edit settings, inspect the signal and record what you observe. Nothing runs automatically.
+        </p>
+      </div>
+      <div class="configure-tools">
+        <button class="primary" onclick={() => void acousticPanel?.openSmart()}
+          >Smart Configure</button
+        ><button class="secondary" onclick={() => acousticPanel?.openListening()}
+          >Listen to your ESC</button
+        >
+      </div>
+      <div class="saved-picker">
+        <label
+          >Selected ESC profile<select bind:value={selectedProfile} onchange={loadProfile}
+            ><option value="">New configuration</option>{#each view?.profiles || [] as p, i}<option
+                value={String(i)}>{p.name}{p.review?.simulated ? ' · simulation' : ''}</option
+              >{/each}</select
+          ></label
+        ><label>Profile name<input bind:value={name} /></label><button
+          class="text-button"
+          onclick={() => {
+            name = `${name} copy`;
+            selectedProfile = '';
+          }}>Save as new</button
+        >
+      </div>
+      <details class="battery-info">
+        <summary>Battery information · entered specifications, not measurements</summary><button
+          class="text-button"
+          onclick={() => {
+            review.battery = hrbBattery();
+            void edit();
+          }}>Use HRB 6000mAh 3S label specifications</button
+        ><button
+          class="text-button"
+          onclick={() => {
+            review.battery = null;
+            void edit();
+          }}>Clear battery information</button
+        >{#if review.battery}<div class="parameter-grid">
+            <label
+              >Battery manufacturer<input
+                bind:value={review.battery.manufacturer}
+                oninput={() => void edit()}
               /></label
-            >
-          </div>
-        </section>
-        <section class="panel">
-          <div class="panel-heading"><h2>Saved experiments</h2></div>
-          {#each view?.experiments || [] as e}<button
-              class="saved-item"
-              onclick={() => (designer = JSON.stringify(e, null, 2))}
-              >{e.name}<span>{e.steps.length} steps ↗</span></button
-            >{/each}
-        </section>
-      {:else if page === 'Profiles'}
-        <div class="two-grid">
-          <section class="panel">
-            <div class="panel-heading">
-              <h2>Local profile library</h2>
-              <span class="tag">APPEND ONLY</span>
-            </div>
-            {#each view?.profiles || [] as p}<article class="profile-card">
-                <h3>{p.name}</h3>
-                <p>{p.notes}</p>
-                <span>{p.config.mode} · {p.config.frequency} Hz · GPIO{p.config.output_pin}</span>
-                <div class="evidence">
-                  <b>Verified</b>
-                  <p>{p.verified.join(' · ') || 'No hardware parameters verified.'}</p>
-                  <b>Unverified</b>
-                  <p>{p.unverified.join(' · ')}</p>
-                </div>
-                <div class="button-row">
-                  <button onclick={() => useProfile(p)}>Load into laboratory</button><button
-                    onclick={() => (profileText = JSON.stringify(p, null, 2))}
-                    >Edit / duplicate</button
-                  ><button onclick={() => download('esc-profile.json', JSON.stringify(p, null, 2))}
-                    >Export</button
-                  >
-                </div>
-              </article>{/each}
-          </section>
-          <section class="panel">
-            <div class="panel-heading"><h2>Profile editor</h2></div>
-            <p class="hint">
-              Saving creates a revision and preserves previous verified observations. Runtime
-              configuration still requires explicit Apply and ARM.
-            </p>
-            <textarea
-              class="code-editor"
-              bind:value={profileText}
-              spellcheck="false"
-              aria-label="Profile JSON"
-            ></textarea>
-            <div class="button-row">
-              <button class="primary" onclick={saveProfile}>Save new revision</button><button
-                onclick={() =>
-                  (profileText = JSON.stringify(
-                    {
-                      name: 'New experimental profile',
-                      config: { ...defaultConfig },
-                      verified: [],
-                      unverified: ['All signal and ESC parameters'],
-                      notes: '',
-                    },
-                    null,
-                    2,
-                  ))}>Create profile</button
-              ><button
-                onclick={() =>
-                  (profileText = JSON.stringify(
-                    {
-                      name: 'WANGCL 40A — experimental',
-                      config: { ...defaultConfig },
-                      verified: [],
-                      unverified: ['All WANGCL signal assumptions'],
-                      notes: 'Restored hypotheses, no hardware behavior verified.',
-                    },
-                    null,
-                    2,
-                  ))}>Restore defaults in editor</button
-              ><label class="file-button"
-                >Import<input
-                  type="file"
-                  accept=".json"
-                  onchange={(e) => void importText(e, 'profile')}
+            ><label
+              >Chemistry<input
+                bind:value={review.battery.chemistry}
+                oninput={() => void edit()}
+              /></label
+            >{#each [{ key: 'cells', label: 'Cells · S' }, { key: 'nominal_v', label: 'Nominal voltage · V' }, { key: 'full_v', label: 'Fully charged voltage · V' }, { key: 'capacity_mah', label: 'Capacity · mAh' }, { key: 'advertised_c', label: 'Advertised discharge · C' }] as field}<label
+                >{field.label}<input
+                  type="number"
+                  step="any"
+                  value={review.battery[field.key as keyof Battery] as number}
+                  oninput={(e) => {
+                    review.battery = {
+                      ...review.battery!,
+                      [field.key]: Number(e.currentTarget.value),
+                    };
+                    void edit();
+                  }}
                 /></label
-              >
-            </div>
-          </section>
-        </div>
-      {:else if page === 'Logs'}
-        <section class="panel">
-          <div class="panel-heading">
-            <h2>Commanded telemetry over time</h2>
-            <span class="tag">NO SENSOR MEASUREMENTS</span>
-          </div>
-          <div class="chart-grid">
-            {#each [{ label: 'Pulse width · 500–2500 µs', points: historyPlot }, { label: 'Frequency · 0–400 Hz', points: frequencyPlot }, { label: 'Duty · 0–100 %', points: dutyPlot }, { label: 'State · Boot → EmergencyStop', points: statePlot }] as chart}<div
-              >
-                <div class="metric-label">{chart.label}</div>
-                <svg viewBox="0 0 800 160" role="img" aria-label={chart.label}
-                  ><polyline
-                    points={chart.points}
-                    fill="none"
-                    stroke="var(--accent)"
-                    stroke-width="2"
-                  /></svg
-                >
-              </div>{/each}
-          </div>
-          <div class="transition-list">
-            {#each samples.filter((t, i) => i === 0 || samples[i - 1].state !== t.state) as t}<span
-                >{t.timestamp_ms} ms → {t.state}</span
               >{/each}
           </div>
-        </section>
-        <section class="panel">
+          <p class="hint">
+            Label specifications only. Actual voltage, current, compatibility and battery health are
+            not measured or inferred from 50C.
+          </p>{/if}
+      </details>
+      <div class="configuration-workspace">
+        <section class="parameter-panel">
           <div class="panel-heading">
-            <h2>Structured session history</h2>
-            <div class="button-row">
-              <button onclick={() => void exportLogs()}>Export JSON</button><button
-                onclick={() => void exportLogs(true)}>Export CSV</button
-              ><button
-                onclick={() =>
-                  void call<string>('export_logs', { csv: false })
-                    .then((t) => navigator.clipboard.writeText(t))
-                    .catch((e) => (error = String(e)))}>Copy</button
-              >
-            </div>
-          </div>
-          <div class="log-filters">
-            <input
-              bind:value={filter}
-              placeholder="Search commands, responses and errors…"
-              aria-label="Search logs"
-            /><label class="check"
-              ><input type="checkbox" bind:checked={onlyErrors} />Errors only</label
+            <h2>Controller parameters</h2>
+            <span class="badge"
+              >{modified
+                ? 'User-entered draft'
+                : selectedProfile === ''
+                  ? 'Experimental assumptions'
+                  : 'Saved settings'}</span
             >
           </div>
-          <div class="log-list">
-            {#each entries.slice().reverse() as l}<details class:error-line={l.level === 'error'}>
-                <summary
-                  ><time>{new Date(l.timestamp_ms).toLocaleTimeString()}</time><span class="tag"
-                    >{l.category}</span
-                  ><span>{l.message}</span></summary
-                >{#if l.response}<pre>{JSON.stringify(l.response, null, 2)}</pre>{/if}
-              </details>{/each}
-          </div>
-        </section>
-        <section class="panel">
-          <div class="panel-heading">
-            <h2>Interactive serial console</h2>
-            <span class="tag">LEGACY COMMANDS → STRUCTURED REQUESTS</span>
-          </div>
-          <form
-            class="console-input"
-            onsubmit={(e) => {
-              e.preventDefault();
-              void consoleSend();
-            }}
-          >
-            <span>›</span><input
-              bind:value={commandLine}
-              placeholder="HELP, STATUS, ARM, PWM 1010…"
-              aria-label="Serial command"
-            /><button type="submit" disabled={!connected}>Review & send</button>
-          </form>
-          <p class="hint">
-            Raw firmware lines remain available in an external serial monitor when this app has
-            released the port.
+          <p class="configuration-purpose">
+            <b>Settings define startup and safety bounds — they are not throttle commands.</b> To request
+            motion, use Run after verification and explicit arming. Do not raise the stop or limits to
+            diagnose twitching.
           </p>
+          <details class="pulse-help">
+            <summary>What do these pulse values mean?</summary>
+            <dl>
+              <dt>Stop pulse</dt>
+              <dd>
+                Unidirectional idle/stop hypothesis (default 1000 µs). Changing it also changes
+                startup when no arming override is set.
+              </dd>
+              <dt>Neutral pulse</dt>
+              <dd>
+                Bidirectional idle hypothesis (default 1500 µs); not a forward throttle command.
+              </dd>
+              <dt>Arming pulse</dt>
+              <dd>
+                The startup request sent only after ARM. Blank uses the mode’s stop/neutral. Dwell
+                alone never proves arming.
+              </dd>
+              <dt>Configured limits</dt>
+              <dd>
+                Minimum/maximum define the configured envelope; restricted bounds limit permitted
+                test commands. They do not command the motor or establish the ESC’s physical limits.
+              </dd>
+              <dt>Live throttle command</dt>
+              <dd>
+                The pulse explicitly requested in Run after enabling and confirming arming. Signal
+                OFF means no PWM output, regardless of the stored pulse value.
+              </dd>
+            </dl>
+          </details>
+          <p class="hint">
+            WANGCL defaults are experimental assumptions. The 1000–1100 µs range is a software
+            restriction, not the ESC’s physical operating range.
+          </p>
+          <div class="parameter-grid">
+            <label title="Standard PWM interpretation. Change only while disabled."
+              >Operating mode<select
+                aria-label="Operating mode"
+                bind:value={form.mode}
+                onchange={() => void edit(true)}
+                ><option>Unidirectional</option><option>Bidirectional</option></select
+              ><span class="ack-value"
+                >ESP32: {connected && telemetry ? telemetry.config.mode : 'unavailable'}</span
+              ></label
+            >
+            {#each [{ key: 'frequency', label: 'Signal frequency · Hz', help: 'Firmware accepts 40–400 Hz; verify actual LEDC timing.' }, { key: 'min', label: form.mode === 'Unidirectional' ? 'Stop / minimum · µs' : 'Minimum pulse · µs', help: 'Configured lower pulse limit; not a measured ESC limit.' }, { key: 'neutral', label: 'Neutral pulse · µs', help: 'Bidirectional stop hypothesis; must lie between minimum and maximum.' }, { key: 'max', label: 'Maximum pulse · µs', help: 'Configured pulse ceiling, not permission to test full throttle.' }, { key: 'test_min', label: 'Restricted minimum · µs', help: 'Software safety bound. Must contain stop or neutral.' }, { key: 'test_max', label: 'Restricted maximum · µs', help: 'Physical workspace retains conservative firmware restrictions.' }, { key: 'arming_duration_ms', label: 'Arming dwell · ms', help: 'Waiting does not prove physical arming. 100–60000 ms.' }, { key: 'ramp_duration_ms', label: 'Ramp duration · ms', help: 'Default for deliberate bounded ramps. 1–60000 ms.' }, { key: 'ramp_step_us', label: 'Ramp step · µs', help: 'Maximum pulse step, 1–100 µs.' }, { key: 'heartbeat_ms', label: 'Heartbeat timeout · ms', help: 'Communications loss safe-stops and disarms. 500–60000 ms.' }] as field}
+              <label title={field.help}
+                >{field.label}<input
+                  type="number"
+                  aria-label={field.label}
+                  step="1"
+                  value={form[field.key as keyof Config] as number}
+                  oninput={(e) => {
+                    form = {
+                      ...form,
+                      [field.key]:
+                        e.currentTarget.value === '' ? NaN : Number(e.currentTarget.value),
+                    };
+                    void edit(true);
+                  }}
+                /><span
+                  class="ack-value"
+                  class:changed={connected &&
+                    telemetry &&
+                    form[field.key as keyof Config] !== telemetry.config[field.key as keyof Config]}
+                  >ESP32: {connected && telemetry
+                    ? telemetry.config[field.key as keyof Config]
+                    : 'unavailable'}
+                  {connected && telemetry
+                    ? field.key === 'frequency'
+                      ? 'Hz'
+                      : field.key.endsWith('_ms')
+                        ? 'ms'
+                        : 'µs'
+                    : ''}</span
+                ></label
+              >
+            {/each}
+            <label title="Leave blank to use stop / neutral."
+              >Arming pulse · µs<input
+                aria-label="Arming pulse · µs"
+                type="number"
+                value={form.arming_pulse ?? ''}
+                oninput={(e) => {
+                  form = {
+                    ...form,
+                    arming_pulse:
+                      e.currentTarget.value === '' ? null : Number(e.currentTarget.value),
+                  };
+                  void edit(true);
+                }}
+                placeholder="Blank = automatic"
+              /><span class="ack-value"
+                >ESP32: {connected && telemetry
+                  ? (telemetry.config.arming_pulse ??
+                    (telemetry.config.mode === 'Unidirectional'
+                      ? telemetry.config.min
+                      : telemetry.config.neutral))
+                  : 'unavailable'}
+                {connected && telemetry ? 'µs effective' : ''}</span
+              ></label
+            >
+          </div>
+          <p class="effective-arming">
+            Effective draft arming pulse: <b
+              >{form.arming_pulse ?? (form.mode === 'Unidirectional' ? form.min : form.neutral)} µs</b
+            >
+            · {form.arming_pulse === null ? 'inherited from stop / neutral' : 'explicit override'}.
+            Applying settings does not send this pulse.
+          </p>
+          {#if form.test_min === form.test_max}<p class="range-warning" role="alert">
+              <b>Restricted minimum and maximum are identical ({form.test_min} µs).</b> There is no
+              adjustable test range. This does not request {form.test_min} µs. Check the stop/neutral
+              and restore defaults before diagnosing motion.
+            </p>{/if}
+          <p class="hint">
+            ESP32 values beside the draft are the latest configuration reported by the controller,
+            not measurements. {connected && telemetry
+              ? telemetry.config.selected
+                ? 'A configuration has been explicitly acknowledged.'
+                : 'Boot defaults reported; no configuration applied yet.'
+              : 'Controller unavailable; no current acknowledgement.'}
+          </p>
+          <div class:invalid={!inspection.valid} class="validation-status" role="status">
+            <b>{inspection.valid ? 'Draft supported' : 'Draft needs attention'}</b
+            >{#each inspection.issues as issue}<p>{friendlyError(issue)}</p>{/each}<span
+              >{acknowledged
+                ? 'ESP32 acknowledged these settings'
+                : 'Draft not acknowledged by ESP32'} · {workflow?.configure_complete && acknowledged
+                ? simulated
+                  ? 'Practice review saved'
+                  : 'Verified profile'
+                : 'Verification incomplete'}</span
+            >
+          </div>
+          {#if simulated}<label class="check"
+              ><input
+                type="checkbox"
+                bind:checked={simulationExtended}
+                onchange={() => void inspect()}
+              />Allow broader simulation ranges (never physical)</label
+            >{/if}
+          {#if telemetry?.signal || state !== 'Disarmed'}<button
+              class="secondary"
+              onclick={() => void control('disable')}>Disable control before applying</button
+            >{/if}
+          <div class="button-row">
+            <button
+              class="primary"
+              disabled={pending ||
+                !inspection.valid ||
+                !connected ||
+                !!telemetry?.signal ||
+                state !== 'Disarmed'}
+              onclick={apply}>Apply supported settings</button
+            ><button
+              class="text-button"
+              onclick={() => {
+                form = { ...(telemetry?.config || baseline) };
+                void edit(true);
+              }}>Undo changes</button
+            >
+          </div>
+          <div class="button-row">
+            <button
+              class="text-button"
+              onclick={() => {
+                form = { ...baseline };
+                void edit(true);
+              }}>Restore saved settings</button
+            ><button
+              class="text-button"
+              onclick={() => {
+                form = { ...defaultConfig };
+                void edit(true);
+              }}>Restore Defaults</button
+            >
+          </div>
         </section>
-      {/if}
-      <footer>
-        <span>NATHAN / ENGINEERING LABORATORY</span><span
-          >{view?.data_directory || 'Local workspace'} · No certified safety protection</span
+        <section class="parameter-panel diagnostics-panel" oninput={() => void edit()}>
+          <h2>Guided diagnostics</h2>
+          <div class="parameter-grid">
+            <label>ESC model<input bind:value={review.esc_model} /></label><label
+              >Evidence source<select bind:value={review.source}
+                ><option value="assumption">Experimental assumption</option><option
+                  value="manufacturer">Manufacturer documentation</option
+                ><option value="bench">Physical bench record</option></select
+              ></label
+            >
+          </div>
+          <label
+            >Diagnostic task<select bind:value={diagnostic}
+              ><option value="signal">Inspect signal timing & voltage</option><option value="stop"
+                >Verify stop / neutral</option
+              ><option value="arming">Observe arming response</option></select
+            ></label
+          >
+          <p class="hint">
+            {diagnostic === 'signal'
+              ? 'Use a logic analyser to verify frequency, pulse width and voltage acceptance; USB telemetry only reports commands.'
+              : diagnostic === 'stop'
+                ? 'Use reliable instructions and deliberate unloaded bench testing to establish stop / neutral. Keep a battery disconnect accessible.'
+                : 'Record the actual ESC startup response. A timed wait or a successful command is not proof of arming.'}
+          </p>
+          <label
+            >Motor observation<select bind:value={review.observation}
+              ><option value="nothing">Nothing happens</option><option value="beeps"
+                >ESC / motor beeps</option
+              ><option value="twitching">Motor twitches</option><option value="smooth"
+                >Motor rotates smoothly</option
+              ><option value="stopped">Motor stops unexpectedly</option><option value="other"
+                >Other unexpected behaviour</option
+              ></select
+            ></label
+          >
+          <p class="context-guidance">{observationGuidance(review.observation)}</p>
+          {#if review.observation === 'twitching'}<aside class="twitch-guide">
+              <h3>Motor twitches but does not rotate</h3>
+              <p>
+                Request STOP and disconnect battery power before inspecting connections. Do not
+                increase throttle or change the stop / restricted limits as a workaround.
+              </p>
+              <ul>
+                <li>
+                  <b>Motor phases:</b> inspect all three phase connections for loose plugs, broken leads
+                  or shorts. Follow the motor/ESC wiring instructions.
+                </li>
+                <li>
+                  <b>Battery compatibility:</b> compare battery voltage, cell count and supply capability
+                  with the ESC and motor ratings. Check charge and connectors; do not infer compatibility
+                  from “40 A”.
+                </li>
+                <li>
+                  <b>Signal integrity:</b> check GPIO25, common ground and undamaged wiring. Verify pulse
+                  timing, frequency and 3.3 V acceptance with suitable instruments; keep BEC +5 V insulated.
+                </li>
+                <li>
+                  <b>Arming status:</b> inspect firmware status and actual ESC startup tones. An ACK or
+                  elapsed dwell does not prove physical arming.
+                </li>
+                <li>
+                  <b>ESC documentation:</b> obtain instructions for the exact model, including motor compatibility,
+                  startup, timing and beep codes. WANGCL defaults remain unverified hypotheses.
+                </li>
+                <li>
+                  <b>Mechanical clearance:</b> with battery power disconnected, inspect the unloaded motor
+                  for obstruction or binding.
+                </li>
+              </ul>
+            </aside>{/if}
+          <details class="signal-diagnostics">
+            <summary>Commanded PWM & diagnostic logs</summary>
+            <p class="hint">
+              Firmware-reported commands and calculated timing — not physically measured. {connected
+                ? ''
+                : 'Disconnected: retained readings may be stale.'}
+            </p>
+            <dl class="summary-list">
+              <div>
+                <dt>Output</dt>
+                <dd>
+                  {connected && telemetry?.signal
+                    ? 'Signal ON'
+                    : connected
+                      ? 'Signal OFF — no PWM emitted'
+                      : 'Unknown — controller disconnected'}
+                </dd>
+              </div>
+              <div>
+                <dt>Commanded frequency</dt>
+                <dd>{telemetry?.config.frequency ?? '—'} Hz</dd>
+              </div>
+              <div>
+                <dt>Commanded pulse width</dt>
+                <dd>
+                  {telemetry?.pulse_us ?? '—'} µs {telemetry && !telemetry.signal
+                    ? '(stored request; output OFF)'
+                    : ''}
+                </dd>
+              </div>
+              <div>
+                <dt>Calculated duty cycle</dt>
+                <dd>
+                  {telemetry ? telemetry.duty_percent.toFixed(3) : '—'}% · {telemetry?.duty_counts ??
+                    '—'} LEDC counts {telemetry && !telemetry.signal ? '(not emitted)' : ''}
+                </dd>
+              </div>
+              <div>
+                <dt>Firmware state</dt>
+                <dd>{telemetry?.state ?? 'Unavailable'}</dd>
+              </div>
+              <div>
+                <dt>Device timestamp</dt>
+                <dd>{telemetry?.timestamp_ms ?? '—'} ms since boot</dd>
+              </div>
+              <div>
+                <dt>Physical measurements</dt>
+                <dd>None — verify with a logic analyser; no motor speed sensor.</dd>
+              </div>
+            </dl>
+            <button class="secondary" onclick={exportDiagnostics}>Export Diagnostics</button>
+            <pre class="log-output">{entries
+                .slice(-30)
+                .map(
+                  (l) => `${new Date(l.timestamp_ms).toISOString()} [${l.category}] ${l.message}`,
+                )
+                .join('\n') || 'No diagnostic messages yet.'}</pre>
+          </details>
+          <label
+            >Observations<textarea
+              rows="2"
+              bind:value={review.observations}
+              placeholder={simulated
+                ? 'Simulation observations only; no physical evidence.'
+                : 'What happened, how was it checked, and at which command?'}
+            ></textarea></label
+          >
+          <label
+            >Document / bench reference<input
+              bind:value={review.reference}
+              placeholder="Dated measurement record or manual page"
+            /></label
+          >
+          <div class="parameter-grid">
+            <label
+              >Diagnostic result<select bind:value={review.outcome}
+                ><option value="inconclusive">Inconclusive</option><option value="pass"
+                  >Pass — evidence recorded</option
+                ><option value="fail">Failed — do not run</option></select
+              ></label
+            ><button
+              class="secondary"
+              disabled={!acknowledged || pending}
+              onclick={recordDiagnostic}>Record diagnostic result</button
+            >
+          </div>
+          <p class="hint">
+            Signal {review.signal_verified ? '✓' : 'needs verification'} · Stop {review.stop_verified
+              ? '✓'
+              : 'needs verification'} · Arming {review.arming_verified
+              ? '✓'
+              : 'needs verification'}{simulated ? ' · SIMULATION ONLY' : ' · operator attestations'}
+          </p>
+          <label class="check"
+            ><input type="checkbox" bind:checked={review.wiring_checked} />Unloaded motor secured;
+            wiring checked; battery disconnect accessible.</label
+          >
+          <details>
+            <summary>Inspect command, acknowledgement & evidence</summary>
+            <p class="hint">
+              Last modified: {view?.profiles.find((p) => p.name === name)?.modified_ms
+                ? new Date(
+                    view.profiles.find((p) => p.name === name)!.modified_ms!,
+                  ).toLocaleString()
+                : 'Not saved'} · Last validated: {view?.profiles.find((p) => p.name === name)
+                ?.validated_ms
+                ? new Date(
+                    view.profiles.find((p) => p.name === name)!.validated_ms!,
+                  ).toLocaleString()
+                : 'Not yet'}
+            </p>
+            <dl class="summary-list">
+              <div>
+                <dt>Commanded signal</dt>
+                <dd>
+                  {telemetry?.signal
+                    ? `${telemetry.pulse_us} µs at ${telemetry.config.frequency} Hz`
+                    : 'Signal disabled'}
+                </dd>
+              </div>
+              <div>
+                <dt>Last acknowledgement</dt>
+                <dd>{view?.device.last_ack ?? 'None'}</dd>
+              </div>
+              <div>
+                <dt>Device status</dt>
+                <dd>{operatingStatus(telemetry, connected)}</dd>
+              </div>
+            </dl>
+            {#each review.records || [] as record}<p class="hint">
+                {record.kind} · {new Date(record.timestamp_ms).toLocaleString()} · {record.simulated
+                  ? 'simulation'
+                  : 'operator evidence'} · {record.notes}
+              </p>{/each}
+          </details>
+        </section>
+      </div>
+      <div class="configuration-actions">
+        <button
+          class="secondary"
+          disabled={pending || !inspection.valid}
+          onclick={() => void save(true)}>Save draft</button
+        ><button
+          class="primary"
+          disabled={pending || !inspection.valid || !acknowledged}
+          onclick={() => void save()}>Save configuration</button
+        ><button
+          class="primary"
+          disabled={!workflow?.configure_complete || !acknowledged || modified}
+          onclick={() => void navigate('run')}
+          >Continue to Run <span aria-hidden="true">→</span></button
         >
-      </footer>
-    </main>
-    <div class="statusbar">
-      <span
-        ><i class="connection-dot" class:online={connected}></i>{connected
-          ? view?.device.target
-          : 'Disconnected'} <b>115200 baud</b></span
-      ><span
-        >{simulation ? 'SIMULATION ONLY · ' : ' '}{telemetry?.state ?? 'No active device'} · {telemetry?.signal
-          ? 'PWM ON'
-          : 'PWM OFF'} · Protocol v{view?.device.device?.protocol_version ?? '—'}</span
-      >
-    </div>
-  </div>
-  {#if confirmation}<div class="modal-backdrop">
-      <dialog use:mountDialog class="modal" aria-labelledby="confirm-title">
-        <div class="eyebrow">EXPLICIT OPERATOR APPROVAL</div>
-        <h2 id="confirm-title">{confirmation.title}</h2>
-        <pre>{confirmation.body}</pre>
-        <label class="check"
-          ><input type="checkbox" bind:checked={consent} />I reviewed this action, secured the
-          unloaded motor, and have an accessible physical battery disconnect.</label
-        >{#if confirmation.physical}<label class="check"
-            ><input type="checkbox" bind:checked={batterySafe} />The ESC battery is physically
-            disconnected and the red BEC wire is insulated.</label
-          >{/if}
+      </div>
+      {#if workflow?.issues.length}<p class="hint">{workflow.issues.join(' ')}</p>{/if}
+      <AcousticPanel
+        bind:this={acousticPanel}
+        {simulated}
+        battery={review.battery}
+        escModel={review.esc_model}
+        behaviour={review.observation}
+        notes={review.observations}
+        onDraft={(draft) => {
+          form = { ...draft };
+          void edit(true);
+          notice =
+            'Smart Configure suggestion copied into the draft. Review it; nothing was applied or armed.';
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+      />
+      <details class="disclosure advanced">
+        <summary>Advanced diagnostics & profile files</summary>
+        <p class="hint">
+          GPIO25 · hardware LEDC · {view?.device.device?.resolution_bits || 16}-bit. These
+          diagnostic tools retain firmware restrictions.
+        </p>
         <div class="button-row">
           <button
-            class="emergency"
-            onclick={() => {
-              confirmation = null;
-              void stop();
-            }}>■ STOP now</button
-          >
-          <button onclick={() => (confirmation = null)}>Cancel</button><button
-            class="primary"
-            disabled={!consent || (confirmation.physical && !batterySafe)}
-            onclick={accept}>Authorize this action</button
+            class="text-button"
+            onclick={() =>
+              download(
+                'motor-profile.json',
+                JSON.stringify(
+                  {
+                    name,
+                    config: form,
+                    review,
+                    verified: [],
+                    unverified: ['Imported evidence requires compatibility checks'],
+                    notes: review.observations,
+                  },
+                  null,
+                  2,
+                ),
+              )}>Export profile</button
+          ><label class="file-button"
+            >Import profile<input type="file" accept=".json" onchange={importProfile} /></label
           >
         </div>
-      </dialog>
-    </div>{/if}
+        <details class="disclosure">
+          <summary>Unloaded bench diagnostic tools</summary>
+          <p>
+            Use simulation first. Physical diagnostics retain all firmware restrictions and require
+            deliberate authorization. Nothing runs automatically.
+          </p>
+          <label
+            >Guided procedure<select bind:value={selectedGuide}
+              >{#each view?.templates || [] as e, i}<option value={i}>{e.name}</option
+                >{/each}</select
+            ></label
+          >{#if guide}<p>{guide.objective}</p>
+            <ol>
+              {#each guide.steps as s}<li>{stepDescription(s)}</li>{/each}
+            </ol>
+            <button
+              class="secondary"
+              disabled={!connected || (!simulated && !workflow?.run_available)}
+              onclick={() => guide && runGuide(guide)}>Review & start diagnostic</button
+            >{/if}{#if view?.device.experiment.waiting}<p class="attention">
+              {view.device.experiment.waiting}
+            </p>
+            <label>Observation<input bind:value={actual} /></label><label
+              >Beep pattern<input bind:value={beeps} /></label
+            ><button class="secondary" onclick={resume}>Review & continue</button>{/if}
+          <details>
+            <summary>Build a reusable diagnostic procedure</summary><label
+              >Procedure name<input bind:value={customName} /></label
+            >
+            <div class="button-row">
+              <select bind:value={stepType} aria-label="Diagnostic step"
+                ><option value="enable_pwm">Begin startup signal</option><option value="disable_pwm"
+                  >Disable signal</option
+                ><option value="confirm_armed">Confirm observed arming</option><option value="wait"
+                  >Wait</option
+                ><option value="set_pulse">Restricted pulse</option><option value="ramp"
+                  >Bounded ramp</option
+                ><option value="confirm">Operator confirmation</option><option value="observe"
+                  >Record observation</option
+                ><option value="stop">Stop</option><option value="disarm">Disarm</option></select
+              ><input
+                type="number"
+                bind:value={stepValue}
+                aria-label="Step value in milliseconds or microseconds"
+              /><button class="secondary" onclick={addStep}>Add step</button>
+            </div>
+            <ol>
+              {#each customSteps as s, i}<li>
+                  {stepDescription(s)}
+                  <button
+                    class="text-button"
+                    onclick={() => (customSteps = customSteps.filter((_, j) => j !== i))}
+                    >Remove</button
+                  >
+                </li>{/each}
+            </ol>
+            <button class="secondary" onclick={saveProcedure}>Validate & save procedure</button>
+          </details>
+          {#each view?.experiments || [] as e}<button
+              class="text-button"
+              disabled={!simulated && !workflow?.run_available}
+              onclick={() => runGuide(e)}>Review saved procedure: {e.name}</button
+            >{/each}
+        </details>
+      </details>
+    {:else}
+      <div class="intro run-intro">
+        <div class="eyebrow">STEP 3 OF 3</div>
+        <h1>Your motor bench, ready to control.</h1>
+        <p>
+          {workflow?.profile_name || 'No reviewed profile selected'}
+          <span class="dot-separator">·</span>
+          {connected ? 'Controller connected' : 'Controller disconnected'}
+        </p>
+      </div>
+      <button class="text-button" onclick={() => void navigate('configure')}
+        >Edit configuration</button
+      >
+      {#if !workflow?.run_available}<div class="message error">
+          <div>
+            <b>Control is unavailable</b>{#each workflow?.issues || [] as issue}<p>
+                {issue}
+              </p>{/each}<button class="secondary" onclick={() => void navigate('configure')}
+              >Review configuration</button
+            >
+          </div>
+        </div>{/if}
+      <section class="motor-control" aria-label="Motor control">
+        <div class="operating-status">
+          <i class:online={enabled}></i>{operatingStatus(telemetry, connected)}
+        </div>
+        <div class="command-indicator">{commandPercent}<span>%</span></div>
+        <p class="command-caption">Commanded level <span>· not measured motor speed</span></p>
+        <div class="slider-wrap">
+          <label for="motor-command">Command within the reviewed test range <b>{percent}%</b></label
+          ><input
+            id="motor-command"
+            type="range"
+            min="0"
+            max="100"
+            step="1"
+            bind:value={percent}
+            disabled={!enabled || !workflow?.run_available}
+          />
+          <div class="slider-ends">
+            <span>Configured stop request</span><span>Restricted maximum</span>
+          </div>
+        </div>
+        <div class="run-actions">
+          {#if state === 'Arming'}<button
+              class="primary"
+              disabled={!workflow?.run_available}
+              onclick={confirmArmed}>Confirm ESC arming <span aria-hidden="true">→</span></button
+            >{:else if !enabled}<button
+              class="primary"
+              disabled={!workflow?.run_available || state === 'EmergencyStop' || state === 'Fault'}
+              onclick={enable}>Enable control <span aria-hidden="true">→</span></button
+            >{:else}<button
+              class="primary"
+              disabled={!workflow?.run_available}
+              onclick={sendCommand}>Apply command <span aria-hidden="true">→</span></button
+            >{/if}<button
+            class="secondary"
+            disabled={!connected}
+            onclick={() => {
+              percent = 0;
+              void control('disable');
+            }}>Disable control</button
+          ><button class="stop-button large-stop" onclick={stop}>■ STOP</button>
+        </div>
+        <p class="stop-note">
+          No speed sensor is connected. A stop command does not prove the motor is physically
+          stopped.<br /><b>Disconnect the motor battery to independently remove power.</b>
+        </p>
+      </section>
+      <details class="disclosure">
+        <summary>Details</summary>
+        <dl class="summary-list">
+          <div>
+            <dt>Commanded pulse</dt>
+            <dd>{telemetry?.pulse_us ?? '—'} µs</dd>
+          </div>
+          <div>
+            <dt>PWM frequency / period</dt>
+            <dd>
+              {telemetry?.config.frequency ?? '—'} Hz / {telemetry?.period_us.toFixed(1) ?? '—'} µs
+            </dd>
+          </div>
+          <div>
+            <dt>Calculated duty</dt>
+            <dd>{telemetry?.duty_percent.toFixed(3) ?? '—'}%</dd>
+          </div>
+        </dl>
+        <svg class="wave" viewBox="0 0 1000 88" role="img" aria-label="Commanded PWM waveform"
+          ><polyline
+            points={waveform(
+              telemetry?.signal ?? false,
+              telemetry?.pulse_us ?? 1000,
+              telemetry?.period_us ?? 20000,
+            )}
+            fill="none"
+            stroke="var(--accent)"
+            stroke-width="3"
+          /></svg
+        >
+        <p>Commanded values only. No physical signal measurement is available.</p>
+      </details>
+    {/if}
+    <details class="disclosure diagnostics">
+      <summary>Diagnostics</summary>
+      <p>
+        Technical information for troubleshooting. These reports do not measure physical motor
+        behavior.
+      </p>
+      <dl class="summary-list">
+        <div>
+          <dt>Internal controller state</dt>
+          <dd>{state}</dd>
+        </div>
+        <div>
+          <dt>Firmware version</dt>
+          <dd>{view?.device.device?.firmware_version ?? 'Not connected'}</dd>
+        </div>
+        <div>
+          <dt>Protocol / source</dt>
+          <dd>
+            {view?.device.device?.protocol_version ?? '—'} / {view?.device.device?.git_commit ??
+              '—'}
+          </dd>
+        </div>
+      </dl>
+      <div class="button-row">
+        <button class="secondary" onclick={() => void exportLogs()}>Export JSON</button><button
+          class="secondary"
+          onclick={() => void exportLogs(true)}>Export CSV</button
+        ><button
+          class="secondary"
+          onclick={() =>
+            void call<string>('export_logs', { csv: false })
+              .then((t) => navigator.clipboard.writeText(t))
+              .catch((e) => {
+                error = friendlyError(e);
+              })}>Copy logs</button
+        ><button
+          class="secondary"
+          onclick={() => void call('heartbeat', { enabled: !view?.device.heartbeat })}
+          >{view?.device.heartbeat ? 'Pause' : 'Enable'} heartbeat</button
+        >
+      </div>
+      <label>Search logs<input bind:value={filter} /></label><label class="check"
+        ><input type="checkbox" bind:checked={errorsOnly} />Errors only</label
+      >
+      <pre class="log-output">{entries
+          .slice(-60)
+          .map(
+            (l) => `${new Date(l.timestamp_ms).toLocaleTimeString()} ${l.category}: ${l.message}`,
+          )
+          .join('\n') || 'No messages yet.'}{technicalError
+          ? `\nLast error: ${technicalError}`
+          : ''}</pre>
+      <details>
+        <summary>Build & installation output</summary>
+        <pre>{view?.job.logs.join('\n') || 'No build has been started.'}</pre>
+      </details>
+      <form
+        class="console"
+        onsubmit={(e) => {
+          e.preventDefault();
+          ask(
+            'Send diagnostic command',
+            `Review this explicit diagnostic command: ${commandLine}. Existing safety checks still apply.`,
+            async () => {
+              await call('console', { line: commandLine, authorized: true });
+              commandLine = '';
+            },
+          );
+        }}
+      >
+        <label
+          >Technical serial command<input bind:value={commandLine} placeholder="STATUS" /></label
+        ><button class="secondary" type="submit">Review & send</button>
+      </form>
+    </details>
+    <footer>
+      <span>For secured, unloaded electric motor bench testing.</span><span
+        >Software STOP is not an independent power disconnect.</span
+      >
+    </footer>
+  </main>
+  {#if modal}<dialog use:dialog class="confirmation" aria-labelledby="approval-title">
+      <div class="eyebrow">OPERATOR CONFIRMATION</div>
+      <h2 id="approval-title">{modal.title}</h2>
+      <p class="modal-body">{modal.body}</p>
+      <label class="check"
+        ><input type="checkbox" bind:checked={consent} />I reviewed this action and secured the
+        motor without a propeller or driven load.</label
+      >{#if modal.physical}<label class="check"
+          ><input type="checkbox" bind:checked={powerDisconnected} />The motor battery is physically
+          disconnected and the red BEC wire is insulated.</label
+        >{/if}
+      <div class="button-row">
+        <button class="stop-button" onclick={stop}>■ STOP</button><button
+          class="secondary"
+          onclick={() => (modal = null)}>Cancel</button
+        ><button
+          class="primary"
+          disabled={!consent || (modal.physical && !powerDisconnected)}
+          onclick={accept}>Confirm & continue</button
+        >
+      </div>
+    </dialog>{/if}
 </div>

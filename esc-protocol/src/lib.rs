@@ -43,6 +43,8 @@ pub enum ErrorCode {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Capabilities {
+    #[serde(default)]
+    pub device_id: Option<String>,
     pub firmware_version: String,
     pub build_timestamp: String,
     pub git_commit: String,
@@ -57,6 +59,7 @@ pub struct Capabilities {
 impl Capabilities {
     pub fn new(simulated: bool, build: &str, git: &str) -> Self {
         Self {
+            device_id: simulated.then(|| "laboratory-simulator-v1".into()),
             firmware_version: env!("CARGO_PKG_VERSION").into(),
             build_timestamp: build.into(),
             git_commit: git.into(),

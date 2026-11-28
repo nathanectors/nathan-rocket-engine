@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 build = "build.rs"
 [dependencies]
-lab-host.workspace = true
+lab-host = { workspace = true, features = ["microphone"] }
 esc-core.workspace = true
 esc-protocol.workspace = true
 serde.workspace = true

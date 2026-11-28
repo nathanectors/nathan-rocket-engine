@@ -6,3 +6,5 @@
 /desktop/dist/
 /desktop/src-tauri/gen/
 .DS_Store
+/desktop/test-results/
+/desktop/playwright-report/

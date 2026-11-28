@@ -1,6 +1,6 @@
 [workspace]
-members = ["esc-core", "esc-protocol", "firmware", "lab-host", "xtask", "desktop/src-tauri"]
-default-members = ["esc-core", "esc-protocol", "lab-host", "xtask"]
+members = ["esc-diagnostics", "esc-audio", "esc-core", "esc-protocol", "firmware", "lab-host", "xtask", "desktop/src-tauri"]
+default-members = ["esc-diagnostics", "esc-audio", "esc-core", "esc-protocol", "lab-host", "xtask"]
 resolver = "2"
 
 [workspace.package]
@@ -9,6 +9,11 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+esc-diagnostics = { path = "esc-diagnostics" }
+esc-audio = { path = "esc-audio" }
+cpal = "0.18"
+rustfft = "6"
+hound = "3"
 esc-core = { path = "esc-core" }
 esc-protocol = { path = "esc-protocol" }
 lab-host = { path = "lab-host" }

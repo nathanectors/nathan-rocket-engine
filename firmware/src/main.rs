@@ -1,4 +1,5 @@
 mod console;
+mod identity;
 mod pwm;
 use anyhow::Result;
 use esc_core::command::Command;
@@ -13,11 +14,10 @@ fn main() -> Result<()> {
     let mut pwm = pwm::Pwm::new(p.ledc.timer0, p.ledc.channel0, p.pins.gpio25)?;
     let mut console = console::Console::new(p.uart0, p.pins.gpio1, p.pins.gpio3)?;
     let clock = EspTaskTimerService::new()?;
-    let mut device = Device::new(Capabilities::new(
-        false,
-        env!("ESC_BUILD_TIMESTAMP"),
-        env!("ESC_GIT_COMMIT"),
-    ));
+    let mut capabilities =
+        Capabilities::new(false, env!("ESC_BUILD_TIMESTAMP"), env!("ESC_GIT_COMMIT"));
+    capabilities.device_id = identity::factory_id();
+    let mut device = Device::new(capabilities);
     let mut json_mode = false;
     console.report(clock.now().as_millis() as u64,&device.esc,&pwm,
         "ESC laboratory: signal OFF. Select SET MODE then ARM. Defaults are hypotheses. Physical battery disconnect is the independent emergency stop. HELP");

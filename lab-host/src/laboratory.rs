@@ -20,6 +20,7 @@ pub struct Job {
     pub busy: bool,
     pub action: String,
     pub status: String,
+    pub phase: String,
     pub logs: Vec<String>,
     pub artifact: Option<String>,
 }
@@ -45,6 +46,7 @@ pub struct JobRequest {
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct View {
+    pub selected_profile: String,
     pub device: Snapshot,
     pub job: Job,
     pub profiles: Vec<Profile>,
@@ -52,11 +54,14 @@ pub struct View {
     pub experiments: Vec<Experiment>,
     pub results: Vec<RunRecord>,
     pub data_directory: String,
+    pub workflow: crate::workflow::Status,
 }
 #[derive(Clone)]
 pub struct Laboratory {
+    pub acoustics: crate::acoustics::Acoustics,
     pub connection: Arc<Mutex<Option<Connection>>>,
     pub store: Store,
+    pub(crate) workflow: Arc<Mutex<crate::workflow::Workflow>>,
     last: Arc<Mutex<Snapshot>>,
     pub job: Arc<Mutex<Job>>,
     pub cancel: Arc<AtomicBool>,
@@ -65,12 +70,79 @@ pub struct Laboratory {
 impl Laboratory {
     pub fn new(data: PathBuf) -> Result<Self> {
         Ok(Self {
+            acoustics: crate::acoustics::Acoustics::new(data.clone())?,
             connection: Arc::new(Mutex::new(None)),
             store: Store::new(data)?,
+            workflow: Arc::new(Mutex::new(crate::workflow::Workflow::default())),
             last: Arc::new(Mutex::new(Snapshot::default())),
             job: Arc::new(Mutex::new(Job::default())),
             cancel: Arc::new(AtomicBool::new(false)),
             busy: Arc::new(AtomicBool::new(false)),
+        })
+    }
+    pub fn diagnostic_context(
+        &self,
+        battery: Option<esc_diagnostics::Battery>,
+        esc_model: String,
+    ) -> Result<esc_diagnostics::Context> {
+        let v = self.view()?;
+        Ok(esc_diagnostics::Context {
+            device_id: v.device.device.as_ref().and_then(|d| d.device_id.clone()),
+            identity_scope: format!(
+                "unknown-{}-{}-{}",
+                std::process::id(),
+                crate::store::process_started_ms(),
+                v.device.connection_id
+            ),
+            firmware: v
+                .device
+                .device
+                .as_ref()
+                .map(|d| {
+                    format!(
+                        "{}:{}:{}",
+                        d.firmware_version, d.build_timestamp, d.git_commit
+                    )
+                })
+                .unwrap_or_default(),
+            protocol: v
+                .device
+                .device
+                .as_ref()
+                .map(|d| d.protocol_version)
+                .unwrap_or_default(),
+            connected: v.device.connected,
+            simulated: v.device.simulated,
+            profile: v.selected_profile,
+            esc_model,
+            battery,
+            config: v
+                .device
+                .telemetry
+                .as_ref()
+                .map(|t| t.config.clone())
+                .unwrap_or_default(),
+            signal: v.device.telemetry.as_ref().is_some_and(|t| t.signal),
+            firmware_state: v
+                .device
+                .telemetry
+                .as_ref()
+                .map(|t| format!("{:?}", t.state))
+                .unwrap_or_default(),
+            physically_verified: v.workflow.configure_complete && !v.device.simulated,
+            experiment_history: v
+                .results
+                .iter()
+                .filter(|r| r.simulated == v.device.simulated)
+                .rev()
+                .take(20)
+                .map(|r| {
+                    format!(
+                        "{}: {}; observations {:?}",
+                        r.definition.name, r.outcome, r.observations
+                    )
+                })
+                .collect(),
         })
     }
     pub fn view(&self) -> Result<View> {
@@ -81,10 +153,23 @@ impl Laboratory {
             .as_ref()
             .map(Connection::view)
             .unwrap_or_else(|| self.last.lock().unwrap().clone());
+        let workflow = self.workflow.lock().unwrap().status(&device);
         Ok(View {
-            device,
+            selected_profile: self.store.selection()?.1,
+            workflow,
+            device: device.clone(),
             job: self.job.lock().unwrap().clone(),
-            profiles: self.store.profiles()?,
+            profiles: self
+                .store
+                .current_profiles()?
+                .into_iter()
+                .map(|mut p| {
+                    p.review = p
+                        .review
+                        .map(|r| crate::workflow::applicable_review(&device, &p.config, r));
+                    p
+                })
+                .collect(),
             templates: crate::experiments::templates(),
             experiments: self.store.experiments()?,
             results: self.store.results()?,
@@ -106,11 +191,18 @@ impl Laboratory {
             bail!("Wait for firmware operation to finish");
         }
         self.disconnect()?;
+        let selection = self.store.selection()?;
         let c = Connection::connect(target, authorized, self.store.clone())?;
+        let connection_id = c.view().connection_id;
         *self.connection.lock().unwrap() = Some(c);
+        if selection.0 == target && !selection.1.is_empty() {
+            let app = self.clone();
+            thread::spawn(move || app.restore_after_connect(connection_id, &selection.1));
+        }
         Ok(())
     }
     pub fn disconnect(&self) -> Result<()> {
+        self.workflow.lock().unwrap().invalidate();
         let existing = { self.connection.lock().unwrap().take() };
         if let Some(c) = existing {
             c.disconnect();
@@ -159,11 +251,15 @@ impl Laboratory {
         {
             bail!("A firmware operation is already active");
         }
+        if !matches!(r.action, JobAction::Build | JobAction::Clean) {
+            self.workflow.lock().unwrap().invalidate();
+        }
         self.cancel.store(false, Ordering::SeqCst);
         *self.job.lock().unwrap() = Job {
             busy: true,
             action: format!("{:?}", r.action),
             status: "Running".into(),
+            phase: "Checking development environment".into(),
             ..Default::default()
         };
         let app = self.clone();
@@ -171,6 +267,11 @@ impl Laboratory {
             let result = app.execute_job(r);
             let mut j = app.job.lock().unwrap();
             j.busy = false;
+            j.phase = if result.is_ok() {
+                "Ready".into()
+            } else {
+                "Installation needs attention".into()
+            };
             j.status = match result {
                 Ok(()) => "Succeeded".into(),
                 Err(e) => format!("Failed: {e:#}"),
@@ -267,6 +368,7 @@ impl Laboratory {
             tooling::artifact(&root)
         };
         if matches!(r.action, JobAction::Build | JobAction::BuildFlash) {
+            self.job.lock().unwrap().phase = "Building firmware".into();
             self.run(tooling::firmware_build(&root)?, 1800)?;
             tooling::validate_image(&image)?;
             tooling::record_build(&root)?;
@@ -276,6 +378,7 @@ impl Laboratory {
         }
         self.job.lock().unwrap().artifact = Some(image.to_string_lossy().into());
         if deployment {
+            self.job.lock().unwrap().phase = "Installing firmware".into();
             self.run(
                 tooling::flash(&root, &r.port, &image, r.authorized, r.physically_safe)?,
                 180,
@@ -285,6 +388,7 @@ impl Laboratory {
         Ok(())
     }
     fn reconnect(&self, port: &str, version: &str) -> Result<()> {
+        self.job.lock().unwrap().phase = "Reconnecting to device".into();
         let start = Instant::now();
         let mut last = "device not ready".to_string();
         while start.elapsed() < Duration::from_secs(15) {
@@ -301,6 +405,7 @@ impl Laboratory {
                             break;
                         }
                         if s.connected {
+                            self.job.lock().unwrap().phase = "Checking installation".into();
                             let device = s.device.context("Missing handshake capabilities")?;
                             if device.simulated || device.firmware_version != version {
                                 c.disconnect();
