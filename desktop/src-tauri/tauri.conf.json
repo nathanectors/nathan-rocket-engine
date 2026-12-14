@@ -12,10 +12,10 @@
   "app": {
     "windows": [
       {
-        "title": "Nathan Rocket Engine Laboratory",
+        "title": "Nathan Motor Controller",
         "width": 1440,
         "height": 960,
-        "minWidth": 960,
+        "minWidth": 760,
         "minHeight": 680
       }
     ],

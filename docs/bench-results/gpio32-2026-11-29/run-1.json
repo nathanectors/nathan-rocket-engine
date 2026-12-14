@@ -1,0 +1,542 @@
+{
+  "device": {
+    "pwm_capture_error": null,
+    "device_id": "6825ddef40e4",
+    "firmware_version": "0.2.0",
+    "build_timestamp": "1795953781",
+    "git_commit": "ecbff26099fc46cf3747c161e0d8d02c470cd7d1",
+    "chip": "esp32-xtensa",
+    "protocol_version": 1,
+    "pwm_pins": [
+      25
+    ],
+    "resolution_bits": 16,
+    "features": [
+      "ledc",
+      "watchdog",
+      "operator-confirmation",
+      "restricted-range",
+      "ramp",
+      "calibration",
+      "legacy-console",
+      "isolated-pwm-capture-gpio32-v1"
+    ],
+    "simulated": false,
+    "compatibility_marker": "nathan-esc-protocol-v1;target=xtensa-esp32-espidf;firmware=0.2.0"
+  },
+  "pwm_test": {
+    "run_id": 2,
+    "active": false,
+    "phase": "completed",
+    "completed": 15,
+    "total": 15,
+    "output_enabled": false,
+    "input_pin": 32,
+    "capture_hz": 80000000,
+    "verdict": "pass",
+    "message": "Sweep complete; output disabled and prior timer restored. GPIO32 timing shares MCU clock; ESC operation unverified"
+  },
+  "pwm_cases": [
+    {
+      "index": 0,
+      "requested": {
+        "frequency_hz": 40,
+        "pulse_us": 1000
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 19,
+        "high_us": 999.9,
+        "low_us": 24001.700000000008,
+        "period_us": 25001.59999999999,
+        "frequency_hz": 39.99744016382953,
+        "duty_percent": 3.999344041981314,
+        "min_high_us": 999.9,
+        "max_high_us": 999.9,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.010111352874446313,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 1,
+      "requested": {
+        "frequency_hz": 40,
+        "pulse_us": 1500
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 19,
+        "high_us": 1500.0250000000003,
+        "low_us": 23501.575000000008,
+        "period_us": 25001.59999999999,
+        "frequency_hz": 39.99744016382953,
+        "duty_percent": 5.999716018174841,
+        "min_high_us": 1500.025,
+        "max_high_us": 1500.025,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.026110328936283626,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 2,
+      "requested": {
+        "frequency_hz": 40,
+        "pulse_us": 2000
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 19,
+        "high_us": 2000.175,
+        "low_us": 23001.424999999996,
+        "period_us": 25001.59999999999,
+        "frequency_hz": 39.99744016382953,
+        "duty_percent": 8.000187987968772,
+        "min_high_us": 2000.175,
+        "max_high_us": 2000.175,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.003199795214641199,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 3,
+      "requested": {
+        "frequency_hz": 50,
+        "pulse_us": 999
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 24,
+        "high_us": 999.1500000000002,
+        "low_us": 19000.84999999999,
+        "period_us": 20000.0,
+        "frequency_hz": 50.0,
+        "duty_percent": 4.995750000000001,
+        "min_high_us": 999.15,
+        "max_high_us": 999.15,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.014720000000579605,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 4,
+      "requested": {
+        "frequency_hz": 50,
+        "pulse_us": 1000
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 24,
+        "high_us": 1000.0625,
+        "low_us": 18999.9375,
+        "period_us": 20000.0,
+        "frequency_hz": 50.0,
+        "duty_percent": 5.000312500000001,
+        "min_high_us": 1000.0625,
+        "max_high_us": 1000.0625,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.0048000000001593435,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 5,
+      "requested": {
+        "frequency_hz": 50,
+        "pulse_us": 1001
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 24,
+        "high_us": 1000.9874999999996,
+        "low_us": 18999.012500000008,
+        "period_us": 20000.0,
+        "frequency_hz": 50.0,
+        "duty_percent": 5.004937499999998,
+        "min_high_us": 1000.9875,
+        "max_high_us": 1000.9875,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.03583999999864318,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 6,
+      "requested": {
+        "frequency_hz": 50,
+        "pulse_us": 1500
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 24,
+        "high_us": 1499.9375,
+        "low_us": 18500.0625,
+        "period_us": 20000.0,
+        "frequency_hz": 50.0,
+        "duty_percent": 7.4996875,
+        "min_high_us": 1499.9375,
+        "max_high_us": 1499.9375,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.004799999999704596,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 7,
+      "requested": {
+        "frequency_hz": 50,
+        "pulse_us": 2000
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 25,
+        "high_us": 2000.125,
+        "low_us": 17999.875,
+        "period_us": 20000.0,
+        "frequency_hz": 50.0,
+        "duty_percent": 10.000625,
+        "min_high_us": 2000.125,
+        "max_high_us": 2000.125,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.009600000000318689,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 8,
+      "requested": {
+        "frequency_hz": 100,
+        "pulse_us": 1000
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 50,
+        "high_us": 1000.0625,
+        "low_us": 8999.9375,
+        "period_us": 10000.0,
+        "frequency_hz": 100.0,
+        "duty_percent": 10.000625,
+        "min_high_us": 1000.0625,
+        "max_high_us": 1000.0625,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.009600000000318689,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 9,
+      "requested": {
+        "frequency_hz": 100,
+        "pulse_us": 1500
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 49,
+        "high_us": 1499.9375,
+        "low_us": 8500.0625,
+        "period_us": 10000.0,
+        "frequency_hz": 100.0,
+        "duty_percent": 14.999375,
+        "min_high_us": 1499.9375,
+        "max_high_us": 1499.9375,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.009599999999409192,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 10,
+      "requested": {
+        "frequency_hz": 100,
+        "pulse_us": 2000
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 49,
+        "high_us": 1999.9624999999987,
+        "low_us": 8000.037499999995,
+        "period_us": 10000.0,
+        "frequency_hz": 100.0,
+        "duty_percent": 19.999624999999988,
+        "min_high_us": 1999.9625,
+        "max_high_us": 1999.9625,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.045760000008158386,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 11,
+      "requested": {
+        "frequency_hz": 400,
+        "pulse_us": 1000
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 200,
+        "high_us": 999.6625000000035,
+        "low_us": 1499.5375000000006,
+        "period_us": 2499.200000000008,
+        "frequency_hz": 400.1280409731101,
+        "duty_percent": 39.99929977592831,
+        "min_high_us": 999.6625,
+        "max_high_us": 999.6625,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.05889884762291331,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 12,
+      "requested": {
+        "frequency_hz": 400,
+        "pulse_us": 1500
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 201,
+        "high_us": 1499.5375000000004,
+        "low_us": 999.6625000000035,
+        "period_us": 2499.200000000008,
+        "frequency_hz": 400.1280409731101,
+        "duty_percent": 60.00070022407152,
+        "min_high_us": 1499.5375,
+        "max_high_us": 1499.5375,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.058898847513773944,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 13,
+      "requested": {
+        "frequency_hz": 400,
+        "pulse_us": 2000
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 200,
+        "high_us": 1999.362499999993,
+        "low_us": 499.8374999999986,
+        "period_us": 2499.200000000008,
+        "frequency_hz": 400.1280409731101,
+        "duty_percent": 80.0001000320097,
+        "min_high_us": 1999.3625,
+        "max_high_us": 1999.3625,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.1344430221215589,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    },
+    {
+      "index": 14,
+      "requested": {
+        "frequency_hz": 50,
+        "pulse_us": 1000
+      },
+      "status": "pass",
+      "measured": {
+        "samples": 24,
+        "high_us": 1000.0625,
+        "low_us": 18999.9375,
+        "period_us": 20000.0,
+        "frequency_hz": 50.0,
+        "duty_percent": 5.000312500000001,
+        "min_high_us": 1000.0625,
+        "max_high_us": 1000.0625,
+        "high_jitter_us": 0.0,
+        "period_jitter_us": 0.0,
+        "duty_count_error": 0.0048000000001593435,
+        "missing_pulses": 0,
+        "interruptions": 0,
+        "invalid_edges": 0,
+        "dropped_edges": 0
+      },
+      "disabled_edges": 0,
+      "disabled_high": false,
+      "source": "ESP32 MCPWM hardware edge capture on GPIO32; physical jumper from GPIO25; shared MCU clock",
+      "reason": "Captured pulse/period/duty and jitter match the requested 16-bit output; disabled intervals contained no edges",
+      "next_action": "Electrical loopback passed for this point; this does not verify ESC voltage compatibility, arming or rotation"
+    }
+  ],
+  "telemetry": {
+    "peripheral": {
+      "source": "LEDC low-speed frequency/duty readback; pin/resolution configured, not electrical measurement",
+      "pin": 25,
+      "resolution_bits": 16,
+      "requested_hz": 50,
+      "readback_hz": 50,
+      "readback_duty": 0,
+      "expected_duty": 0,
+      "consistent": true
+    },
+    "timestamp_ms": 12568,
+    "state": "Disarmed",
+    "config": {
+      "min": 1000,
+      "max": 2000,
+      "neutral": 1500,
+      "frequency": 50,
+      "mode": "Unidirectional",
+      "selected": false,
+      "test_min": 1000,
+      "test_max": 1100,
+      "heartbeat_ms": 3000,
+      "output_pin": 25,
+      "arming_pulse": null,
+      "arming_duration_ms": 3000,
+      "ramp_duration_ms": 1000,
+      "ramp_step_us": 1
+    },
+    "signal": false,
+    "pulse_us": 1000,
+    "period_us": 20000.0,
+    "duty_counts": 0,
+    "duty_percent": 0.0,
+    "ramping": false,
+    "simulated": false,
+    "measured": false,
+    "watchdog_remaining_ms": 3000
+  },
+  "health": {
+    "heartbeats_sent": 48,
+    "heartbeats_ok": 47,
+    "heartbeat_errors": 0,
+    "last_heartbeat_ms": 1795957206273,
+    "rejected_frames": 0,
+    "last_frame_rejection_ms": null,
+    "last_frame_rejection": null
+  },
+  "simulated": false,
+  "source_snapshot_sha256": "4e488b49a00a8cfda10d1c2cae9debd969c04b522348127a312c738f1af48c30",
+  "firmware_elf_sha256": "06452cc2ad95f597f2a262bdf5d3569e570430b8b6838df8e4b5b325084bf548"
+}

@@ -15,7 +15,18 @@ export interface Config {
   ramp_duration_ms: number;
   ramp_step_us: number;
 }
+export interface PeripheralStatus {
+  source: string;
+  pin: number;
+  resolution_bits: number;
+  requested_hz: number;
+  readback_hz: number;
+  readback_duty: number;
+  expected_duty: number;
+  consistent: boolean;
+}
 export interface Telemetry {
+  peripheral?: PeripheralStatus | null;
   timestamp_ms: number;
   state: string;
   config: Config;
@@ -30,6 +41,7 @@ export interface Telemetry {
   watchdog_remaining_ms: number;
 }
 export interface Capabilities {
+  pwm_capture_error?: string | null;
   device_id?: string | null;
   firmware_version: string;
   build_timestamp: string;
@@ -86,9 +98,11 @@ export interface RecordResult {
   observations: { timestamp_ms: number; step: number; actual: string; beeps: string }[];
 }
 export interface View {
+  restoring_settings?: boolean;
   selected_profile: string;
   workflow: WorkflowStatus;
   device: {
+    connection_id?: number;
     connected: boolean;
     connecting: boolean;
     target: string;
@@ -96,6 +110,36 @@ export interface View {
     device: Capabilities | null;
     telemetry: Telemetry | null;
     history: Log[];
+    protocol_history?: Log[];
+    health?: {
+      heartbeats_sent: number;
+      heartbeats_ok: number;
+      heartbeat_errors: number;
+      last_heartbeat_ms: number | null;
+      rejected_frames?: number;
+    };
+    gy91?: {
+      listening: boolean;
+      motion: {
+        timestamp_ms: number;
+        acceleration_g: number[];
+        angular_velocity_dps: number[];
+        die_temperature_c: number;
+      } | null;
+      timestamp_ms: number;
+      active: boolean;
+      message: string;
+      results: {
+        address: number;
+        register: number;
+        chip_id: number | null;
+        recognized: boolean;
+        error: string | null;
+      }[];
+    } | null;
+    pwm_test?: PwmTestProgress | null;
+    pwm_test_pending?: boolean;
+    pwm_cases?: PwmCase[];
     last_ack: number | null;
     last_command: string | null;
     error: string | null;
@@ -163,13 +207,59 @@ export function plot(
     )
     .join(' ');
 }
-export function filteredLogs(logs: Log[], query: string, errors: boolean): Log[] {
+export function filteredLogs(logs: Log[], query: string, errors: boolean, verbose = false): Log[] {
   const q = query.toLowerCase();
   return logs.filter(
     (l) =>
-      (!errors || l.level === 'error') && `${l.category} ${l.message}`.toLowerCase().includes(q),
+      (!errors || l.level === 'error') &&
+      (verbose ||
+        l.level === 'error' ||
+        l.level === 'warning' ||
+        !['heartbeat', 'telemetry', 'poll'].includes(l.category)) &&
+      `${l.category} ${l.message}`.toLowerCase().includes(q),
   );
 }
 export function utc(ms: number): string {
   return new Date(ms).toISOString();
+}
+
+export interface PwmTestProgress {
+  run_id: number;
+  active: boolean;
+  phase: string;
+  completed: number;
+  total: number;
+  output_enabled: boolean;
+  input_pin: number;
+  capture_hz: number;
+  verdict: string;
+  message: string;
+}
+export interface PwmMeasurement {
+  samples: number;
+  high_us: number;
+  low_us: number;
+  period_us: number;
+  frequency_hz: number;
+  duty_percent: number;
+  min_high_us: number;
+  max_high_us: number;
+  high_jitter_us: number;
+  period_jitter_us: number;
+  duty_count_error: number;
+  missing_pulses: number;
+  interruptions: number;
+  invalid_edges: number;
+  dropped_edges: number;
+}
+export interface PwmCase {
+  index: number;
+  requested: { frequency_hz: number; pulse_us: number };
+  status: string;
+  measured: PwmMeasurement | null;
+  disabled_edges: number;
+  disabled_high?: boolean;
+  source: string;
+  reason: string;
+  next_action: string;
 }

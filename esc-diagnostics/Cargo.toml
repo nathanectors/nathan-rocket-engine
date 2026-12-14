@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 [dependencies]
 esc-core.workspace = true
+esc-protocol.workspace = true
 esc-audio.workspace = true
 serde.workspace = true
 [lints]

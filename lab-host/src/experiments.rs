@@ -15,7 +15,10 @@ pub fn templates() -> Vec<Experiment> {
             steps.push(Step::Confirm{prompt:"Confirm only if you physically observed ESC arming. Silence and elapsed time are not proof.".into(),confirm_armed:true});
             match i {5=>steps.push(Step::SetPulse{us:1010}),6=>{steps.push(Step::SetPulse{us:1050});steps.push(Step::Wait{ms:1000});steps.push(Step::SetPulse{us:1010});},7=>{steps.push(Step::Ramp{target_us:1050,duration_ms:1000});steps.push(Step::Wait{ms:1100});},8=>steps.push(Step::DisablePwm),_=>()}
         }
-        steps.push(Step::Observe{prompt:"Record actual motion, timing and audible beep pattern. Simulation cannot supply physical observations.".into()});steps.push(Step::Stop);steps.push(Step::Disarm);
+        // End motion before asking for observations. Keep the reviewed minimum
+        // pulse and heartbeat active while the operator records the result.
+        if (5..=7).contains(&i) { steps.push(Step::Wait{ms:5000}); steps.push(Step::SetPulse{us:c.stop()}); }
+        steps.push(Step::Observe{prompt:"Record actual motion, timing and audible beep pattern. Simulation cannot supply physical observations.".into()});steps.push(Step::Stop);
         Experiment{name:name.into(),objective:objective.into(),preconditions:vec!["Motor secured; no propeller or driven load".into(),"Battery disconnect accessible; common ground; BEC positive insulated".into(),"Validate signal voltage and PWM timing; stop on unexpected behavior".into()],expected:"Unknown until tested. Record pass, fail or inconclusive against the objective; never infer WANGCL specifications from this template.".into(),steps}
     }).collect()
 }
@@ -53,6 +56,32 @@ mod tests {
         assert_eq!(templates().len(), 10);
         for t in templates() {
             t.validate().unwrap();
+        }
+    }
+    #[test]
+    fn motor_templates_return_to_minimum_before_observation_and_retain_stop() {
+        for experiment in templates().into_iter().skip(5).take(3) {
+            let observation = experiment
+                .steps
+                .iter()
+                .position(|s| matches!(s, Step::Observe { .. }))
+                .unwrap();
+            assert!(matches!(
+                experiment.steps[observation - 1],
+                Step::SetPulse { us: 1000 }
+            ));
+            assert!(matches!(
+                experiment.steps[observation - 2],
+                Step::Wait { ms: 5000 }
+            ));
+            assert!(matches!(experiment.steps.last(), Some(Step::Stop)));
+            assert!(experiment.steps[..observation].iter().any(|s| matches!(
+                s,
+                Step::Confirm {
+                    confirm_armed: true,
+                    ..
+                }
+            )));
         }
     }
     #[test]

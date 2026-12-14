@@ -202,10 +202,15 @@ impl Workflow {
                 d.protocol_version == VERSION
                     && d.chip == "esp32-xtensa"
                     && d.simulated == s.simulated
+                    && (s.simulated || d.features.iter().any(|f| f == esc_core::pwm_test::FEATURE))
             });
         let mut issues = self.reason.iter().cloned().collect::<Vec<_>>();
         if !setup {
-            issues.push("Connect a controller and check its firmware in Setup.".into());
+            issues.push(if s.connected && !s.simulated {
+                "Firmware update required: install GPIO32 capture firmware in Setup.".into()
+            } else {
+                "Connect a controller and check its firmware in Setup.".into()
+            });
         }
         let valid = self.approval.as_ref().is_some_and(|a| {
             a.session == self.session
@@ -333,6 +338,9 @@ impl Laboratory {
         }
         let c = self.connected()?;
         let snapshot = c.view();
+        if snapshot.pwm_test.as_ref().is_some_and(|p| p.active) {
+            bail!("Stop the isolated PWM self-test before changing controller settings");
+        }
         if snapshot
             .telemetry
             .as_ref()
@@ -391,6 +399,23 @@ impl Laboratory {
         review.simulated = device.simulated;
         let now = timestamp();
         let p = Profile {
+            experiment_evidence: self
+                .investigation
+                .records()
+                .into_iter()
+                .filter(|r| {
+                    r.context.device_id == device.device.as_ref().and_then(|d| d.device_id.clone())
+                        && r.simulated == device.simulated
+                        && device.device.as_ref().is_some_and(|d| {
+                            r.context.firmware
+                                == format!(
+                                    "{}:{}:{}",
+                                    d.firmware_version, d.build_timestamp, d.git_commit
+                                )
+                        })
+                        && same(&r.context.config, &config)
+                })
+                .collect(),
             battery: review.battery.clone(),
             device: device.device.clone(),
             binding: Some(identity(&device)),
@@ -416,6 +441,7 @@ impl Laboratory {
             review: Some(review.clone()),
         };
         self.store.save_profile(p)?;
+        self.acoustics.profile_saved(&config)?;
         self.store.remember(&device.target, &name)?;
         workflow.reason = None;
         workflow.approval = Some(Approval {
@@ -622,9 +648,24 @@ impl Laboratory {
                 }
                 thread::sleep(Duration::from_millis(20));
             }
+            if self.store.current_profiles()?.iter().any(|p| {
+                p.name == name
+                    && p.binding
+                        .as_ref()
+                        .is_some_and(|b| b.starts_with("transmitter-v1:"))
+            }) {
+                self.transmitter_load(name)?;
+                return Ok(());
+            }
             self.restore_profile(name)?;
             Ok(())
         })();
+        let _ = self.restoring_settings.compare_exchange(
+            connection_id,
+            0,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         if let Err(e) = result {
             let mut w = self.workflow.lock().unwrap();
             w.reason = Some(e.to_string());
@@ -632,8 +673,8 @@ impl Laboratory {
         }
     }
     pub fn restore_startup(&self, physical_allowed: bool) -> Result<()> {
-        let (target, name) = self.store.selection()?;
-        if target.is_empty() || name.is_empty() {
+        let (target, _name) = self.store.selection()?;
+        if target.is_empty() {
             return Ok(());
         }
         if target == "simulator" {
@@ -655,6 +696,9 @@ impl Laboratory {
             // Explicit recovery, followed by signal off, uses the existing firmware commands.
             c.operation(Operation::Esc(Command::Disarm), false)?;
             return c.operation(Operation::Esc(Command::Signal(false)), false);
+        }
+        if device.pwm_test.as_ref().is_some_and(|p| p.active) {
+            bail!("Stop the isolated PWM self-test before enabling motor control");
         }
         if !self.workflow.lock().unwrap().status(&device).run_available {
             bail!("Run is locked. Reconnect if needed, then review and save the current configuration.");
@@ -686,6 +730,35 @@ impl Laboratory {
 mod tests {
     use super::*;
     use crate::device::Connection;
+    #[test]
+    fn physical_setup_requires_current_capture_pin_capability() {
+        let mut snapshot = Snapshot {
+            connected: true,
+            simulated: false,
+            ..Default::default()
+        };
+        let mut caps = esc_protocol::Capabilities::new(false, "test", "old");
+        caps.features.push("isolated-pwm-capture-gpio34-v1".into());
+        snapshot.device = Some(caps);
+        let mut workflow = Workflow::default();
+        assert!(!workflow.status(&snapshot).setup_complete);
+        snapshot
+            .device
+            .as_mut()
+            .unwrap()
+            .features
+            .push(esc_core::pwm_test::FEATURE.into());
+        assert!(workflow.status(&snapshot).setup_complete);
+        snapshot
+            .device
+            .as_mut()
+            .unwrap()
+            .features
+            .retain(|f| f != esc_core::pwm_test::FEATURE);
+        snapshot.simulated = true;
+        snapshot.device.as_mut().unwrap().simulated = true;
+        assert!(workflow.status(&snapshot).setup_complete);
+    }
     fn simulation() -> (Laboratory, Connection) {
         static NEXT_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let dir = std::env::temp_dir().join(format!(

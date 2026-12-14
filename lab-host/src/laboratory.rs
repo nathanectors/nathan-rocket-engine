@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -46,6 +46,7 @@ pub struct JobRequest {
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct View {
+    pub restoring_settings: bool,
     pub selected_profile: String,
     pub device: Snapshot,
     pub job: Job,
@@ -58,6 +59,9 @@ pub struct View {
 }
 #[derive(Clone)]
 pub struct Laboratory {
+    pub(crate) restoring_settings: Arc<AtomicU64>,
+    diagnostic_generation: Arc<std::sync::atomic::AtomicU64>,
+    pub investigation: crate::coordinator::Coordinator,
     pub acoustics: crate::acoustics::Acoustics,
     pub connection: Arc<Mutex<Option<Connection>>>,
     pub store: Store,
@@ -70,6 +74,9 @@ pub struct Laboratory {
 impl Laboratory {
     pub fn new(data: PathBuf) -> Result<Self> {
         Ok(Self {
+            restoring_settings: Arc::new(AtomicU64::new(0)),
+            diagnostic_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            investigation: crate::coordinator::Coordinator::new(data.join("feedback"))?,
             acoustics: crate::acoustics::Acoustics::new(data.clone())?,
             connection: Arc::new(Mutex::new(None)),
             store: Store::new(data)?,
@@ -86,7 +93,34 @@ impl Laboratory {
         esc_model: String,
     ) -> Result<esc_diagnostics::Context> {
         let v = self.view()?;
+        let mut saved_checks = crate::device::loopback_measurements(&v.device);
+        if let Some(review) = v
+            .workflow
+            .review
+            .as_ref()
+            .filter(|r| !r.simulated && !v.device.simulated)
+        {
+            for record in &review.records {
+                if ["signal"].contains(&record.kind.as_str()) {
+                    saved_checks.push(esc_diagnostics::Observation::ExternalCheck {
+                        milestone: record.kind.clone(),
+                        confirmed: true,
+                        source: record.reference.clone(),
+                        notes: record.notes.clone(),
+                    });
+                }
+            }
+        }
         Ok(esc_diagnostics::Context {
+            commanded_pulse: v.device.telemetry.as_ref().map(|t| t.pulse_us).unwrap_or(0),
+            saved_checks,
+            compatible: v.workflow.setup_complete,
+            peripheral: v
+                .device
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.peripheral.clone()),
+            working_saved: v.workflow.configure_complete,
             device_id: v.device.device.as_ref().and_then(|d| d.device_id.clone()),
             identity_scope: format!(
                 "unknown-{}-{}-{}",
@@ -145,6 +179,160 @@ impl Laboratory {
                 .collect(),
         })
     }
+    /// Physical executor deliberately lives outside the observational planner.
+    pub fn gy91_listen(&self, enabled: bool, battery_disconnected: bool) -> Result<()> {
+        if !enabled {
+            return self.connected()?.operation(
+                esc_protocol::Operation::Gy91Listen { enabled: false },
+                false,
+            );
+        }
+        self.gy91_request(
+            battery_disconnected,
+            esc_protocol::Operation::Gy91Listen { enabled: true },
+        )
+    }
+    pub fn gy91_probe(&self, battery_disconnected: bool) -> Result<()> {
+        self.gy91_request(battery_disconnected, esc_protocol::Operation::Gy91Probe)
+    }
+    fn gy91_request(
+        &self,
+        battery_disconnected: bool,
+        operation: esc_protocol::Operation,
+    ) -> Result<()> {
+        if !battery_disconnected {
+            bail!("Disconnect the ESC battery before sensor testing");
+        }
+        let connection = self.connected()?;
+        let view = connection.view();
+        if view.simulated
+            || !view
+                .device
+                .as_ref()
+                .is_some_and(|d| d.features.iter().any(|f| f == esc_protocol::GY91_FEATURE))
+        {
+            bail!("Install GY-91 probe firmware through Setup first");
+        }
+        if self.investigation.is_busy()
+            || view.experiment.active
+            || view.pwm_test.as_ref().is_some_and(|p| p.active)
+            || view.gy91.as_ref().is_some_and(|p| p.active || p.listening)
+        {
+            bail!("Wait for the current diagnostic to finish");
+        }
+        let telemetry = view.telemetry.context("Controller telemetry unavailable")?;
+        if telemetry.state != esc_core::State::Disarmed || telemetry.signal {
+            bail!("GY-91 probe requires Disarmed and signal OFF");
+        }
+        connection.operation(operation, false)
+    }
+    pub fn pwm_self_test(&self, authorized: bool, isolated_and_wired: bool) -> Result<()> {
+        if !authorized || !isolated_and_wired {
+            bail!("Explicit ESC signal/battery disconnection and GPIO25–GPIO32 wiring confirmation required");
+        }
+        if self.investigation.is_busy() {
+            bail!("Stop the current investigation before isolated self-testing");
+        }
+        let connection = self.connected()?;
+        let view = connection.view();
+        if !view.connected
+            || !self.view()?.workflow.setup_complete
+            || view.simulated
+            || !view
+                .device
+                .as_ref()
+                .is_some_and(|d| d.features.iter().any(|f| f == esc_core::pwm_test::FEATURE))
+        {
+            bail!("Install compatible GPIO32 capture firmware on the ESP32 using Setup; simulation cannot supply physical measurements");
+        }
+        if view
+            .pwm_test
+            .as_ref()
+            .is_some_and(|p| p.active || view.pwm_cases.len() < p.completed)
+        {
+            bail!("A self-test is active or captured results are still being retrieved");
+        }
+        let telemetry = view.telemetry.context("Controller telemetry unavailable")?;
+        esc_core::pwm_test::authorize(telemetry.state, telemetry.signal, isolated_and_wired)
+            .map_err(anyhow::Error::msg)?;
+        connection.operation(
+            esc_protocol::Operation::PwmSelfTest { isolated_and_wired },
+            true,
+        )
+    }
+    pub fn diagnostic_startup(&self, authorized: bool, battery_disconnected: bool) -> Result<()> {
+        use esc_core::{command::Command, State};
+        if !authorized {
+            bail!("Explicit approval of this bounded physical proposal is required");
+        }
+        let connection = self.connected()?;
+        let view = connection.view();
+        if !self.view()?.workflow.setup_complete {
+            bail!("Compatible firmware handshake is required before any signal test");
+        }
+        if view.pwm_test.as_ref().is_some_and(|p| p.active) {
+            bail!("Stop the isolated PWM self-test before motor diagnostics");
+        }
+        let telemetry = view
+            .telemetry
+            .as_ref()
+            .context("Controller telemetry unavailable")?;
+        if !view.connected || telemetry.state != State::Disarmed || telemetry.signal {
+            bail!("Explicitly disarm and disable signal first; faults and STOP latches are never automatically cleared");
+        }
+        let config = &telemetry.config;
+        // Deliberately a single conservative hypothesis, never a parameter search.
+        if config.mode != esc_core::config::Mode::Unidirectional
+            || config.frequency != 50
+            || config.stop() != 1000
+            || config.arming_pulse.unwrap_or(config.stop()) != 1000
+            || config.test_min != 1000
+            || config.test_max > 1100
+        {
+            bail!("This proposal supports only the explicit 50 Hz / 1000 µs hypothesis and the firmware's initial restricted range; review manual configuration");
+        }
+        if !battery_disconnected {
+            let context = self.diagnostic_context(None, "WANGCL 40A".into())?;
+            let audio = self.acoustics.view(&view)?;
+            let session = audio
+                .active_session
+                .context("Start an investigation first")?;
+            let evidence: Vec<_> = session
+                .observations
+                .iter()
+                .chain(context.saved_checks.iter())
+                .cloned()
+                .collect();
+            if !esc_diagnostics::milestones(&context, &evidence)
+                .iter()
+                .any(|m| m.id == "signal" && m.complete)
+            {
+                bail!("First import an independently measured GPIO25 waveform for these settings; the battery-disconnected signal test does not establish ESC compatibility");
+            }
+            if !telemetry
+                .peripheral
+                .as_ref()
+                .is_some_and(|p| p.matches(config, telemetry.signal, telemetry.pulse_us))
+            {
+                bail!(
+                    "Consistent peripheral readback required before a powered startup observation"
+                );
+            }
+        }
+        self.apply_review_settings(config.clone())?;
+        connection.operation(esc_protocol::Operation::Esc(Command::Arm), true)?;
+        // The transport retains its heartbeat and firmware interlocks. No confirm-armed,
+        // throttle, signal-loss search or later command is scheduled. Always end at STOP.
+        let generation = self.diagnostic_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let token = self.diagnostic_generation.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(8));
+            if token.load(Ordering::SeqCst) == generation {
+                connection.emergency_stop();
+            }
+        });
+        Ok(())
+    }
     pub fn view(&self) -> Result<View> {
         let device = self
             .connection
@@ -155,6 +343,8 @@ impl Laboratory {
             .unwrap_or_else(|| self.last.lock().unwrap().clone());
         let workflow = self.workflow.lock().unwrap().status(&device);
         Ok(View {
+            restoring_settings: device.connection_id != 0
+                && self.restoring_settings.load(Ordering::SeqCst) == device.connection_id,
             selected_profile: self.store.selection()?.1,
             workflow,
             device: device.clone(),
@@ -192,16 +382,28 @@ impl Laboratory {
         }
         self.disconnect()?;
         let selection = self.store.selection()?;
+        let remembered_profile = if selection.0 == target {
+            selection.1.as_str()
+        } else {
+            ""
+        };
+        self.store.remember(target, remembered_profile)?;
         let c = Connection::connect(target, authorized, self.store.clone())?;
         let connection_id = c.view().connection_id;
+        let restore = selection.0 == target && !selection.1.is_empty();
+        self.restoring_settings
+            .store(if restore { connection_id } else { 0 }, Ordering::SeqCst);
         *self.connection.lock().unwrap() = Some(c);
-        if selection.0 == target && !selection.1.is_empty() {
+        if restore {
             let app = self.clone();
             thread::spawn(move || app.restore_after_connect(connection_id, &selection.1));
         }
         Ok(())
     }
     pub fn disconnect(&self) -> Result<()> {
+        self.restoring_settings.store(0, Ordering::SeqCst);
+        self.investigation.cancel();
+        self.acoustics.stop_all();
         self.workflow.lock().unwrap().invalidate();
         let existing = { self.connection.lock().unwrap().take() };
         if let Some(c) = existing {
@@ -212,10 +414,54 @@ impl Laboratory {
         Ok(())
     }
     pub fn stop(&self) -> Result<()> {
+        self.diagnostic_generation.fetch_add(1, Ordering::SeqCst);
         let connection = { self.connection.lock().unwrap().clone() };
-        connection
-            .ok_or_else(|| anyhow!("No connected device"))?
-            .emergency_stop();
+        if let Some(c) = &connection {
+            c.emergency_stop();
+        }
+        self.investigation.cancel();
+        self.acoustics.stop_all();
+        connection.context("No connected device")?;
+        Ok(())
+    }
+    pub fn recover_investigation(&self, authorized: bool) -> Result<()> {
+        if !authorized {
+            bail!("Explicit operator recovery approval is required");
+        }
+        self.stop()?;
+        let start = Instant::now();
+        while self.investigation.is_busy() {
+            if start.elapsed() > Duration::from_secs(3) {
+                bail!("Wait for the cancelled investigation worker to finish; the STOP latch remains active");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let connection = self.connected()?;
+        while connection.stop_pending()
+            || connection
+                .view()
+                .telemetry
+                .as_ref()
+                .is_none_or(|t| t.state != esc_core::State::EmergencyStop)
+        {
+            if start.elapsed() > Duration::from_secs(4) {
+                bail!("STOP acknowledgement unavailable; recovery not attempted");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.control(crate::workflow::Control::Disable, false)?;
+        let start = Instant::now();
+        while connection
+            .view()
+            .telemetry
+            .as_ref()
+            .is_none_or(|t| t.state != esc_core::State::Disarmed || t.signal)
+        {
+            if start.elapsed() > Duration::from_secs(2) {
+                bail!("Disarmed / signal OFF acknowledgement unavailable");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         Ok(())
     }
     fn job_log(&self, line: String) {
@@ -507,6 +753,35 @@ impl Laboratory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostic_proposals_never_clear_stop_or_enable_without_approval() {
+        let lab = Laboratory::new(std::env::temp_dir().join(format!(
+            "proposal-gates-{}-{}",
+            std::process::id(),
+            timestamp()
+        )))
+        .unwrap();
+        assert!(lab.diagnostic_startup(false, true).is_err());
+        lab.connect("simulator", false).unwrap();
+        let connection = lab.connected().unwrap();
+        let start = Instant::now();
+        while !connection.view().connected {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lab.diagnostic_startup(true, false).is_err()); // no independent waveform
+        assert!(lab.diagnostic_startup(false, true).is_err());
+        assert!(!connection.view().telemetry.unwrap().signal);
+        lab.stop().unwrap();
+        thread::sleep(Duration::from_millis(80));
+        assert!(lab.diagnostic_startup(true, true).is_err()); // STOP latch preserved
+        assert!(!connection.view().telemetry.unwrap().signal);
+        lab.disconnect().unwrap();
+        fs_cleanup(&lab.store.root);
+    }
+    fn fs_cleanup(path: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(path);
+    }
     #[test]
     fn jobs_reject_unauthorized_physical_actions() {
         let lab = Laboratory::new(std::env::temp_dir().join(format!("lab-jobs-{}", timestamp())))

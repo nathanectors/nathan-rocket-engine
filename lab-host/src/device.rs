@@ -63,7 +63,23 @@ pub struct Log {
     pub response: Option<Response>,
 }
 #[derive(Debug, Clone, Serialize, Default)]
+pub struct ConnectionHealth {
+    pub heartbeats_sent: u64,
+    pub heartbeats_ok: u64,
+    pub heartbeat_errors: u64,
+    pub last_heartbeat_ms: Option<u64>,
+    pub rejected_frames: u64,
+    pub last_frame_rejection_ms: Option<u64>,
+    pub last_frame_rejection: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct Snapshot {
+    pub gy91: Option<esc_protocol::Gy91Probe>,
+    pub protocol_history: Vec<Log>,
+    pub health: ConnectionHealth,
+    pub pwm_test: Option<esc_protocol::pwm_test::Progress>,
+    pub pwm_test_pending: bool,
+    pub pwm_cases: Vec<esc_protocol::pwm_test::CaseResult>,
     pub connection_id: u64,
     pub connected: bool,
     pub connecting: bool,
@@ -78,6 +94,85 @@ pub struct Snapshot {
     pub heartbeat: bool,
     pub experiment: Progress,
 }
+/// Timing evidence only: native capture, current connection/firmware, matching configured point.
+/// This never establishes ESC voltage compatibility, arming or motor operation.
+pub fn loopback_measurements(snapshot: &Snapshot) -> Vec<esc_diagnostics::Observation> {
+    if snapshot.simulated
+        || !snapshot
+            .device
+            .as_ref()
+            .is_some_and(|d| d.features.iter().any(|f| f == esc_core::pwm_test::FEATURE))
+    {
+        return vec![];
+    }
+    let Some(progress) = snapshot.pwm_test.as_ref().filter(|p| {
+        !p.active
+            && p.verdict == "pass"
+            && p.input_pin == 32
+            && p.capture_hz > 0
+            && p.completed == esc_core::pwm_test::POINTS.len()
+            && snapshot.pwm_cases.len() == p.completed
+    }) else {
+        return vec![];
+    };
+    if !esc_core::pwm_test::POINTS
+        .iter()
+        .enumerate()
+        .all(|(index, point)| {
+            snapshot.pwm_cases.iter().any(|case| {
+                case.index == index
+                    && case.requested == *point
+                    && case.status == "pass"
+                    && case.disabled_edges == 0
+                    && !case.disabled_high
+                    && case.measured.as_ref().is_some_and(|m| {
+                        m.samples >= 5
+                            && m.dropped_edges == 0
+                            && m.invalid_edges == 0
+                            && m.missing_pulses == 0
+                            && m.interruptions == 0
+                    })
+            })
+        })
+    {
+        return vec![];
+    }
+    let Some(telemetry) = &snapshot.telemetry else {
+        return vec![];
+    };
+    let Some(case) = snapshot.pwm_cases.iter().rev().find(|c| {
+        c.status == "pass"
+            && c.requested.frequency_hz == telemetry.config.frequency
+            && c.requested.pulse_us == telemetry.config.stop()
+    }) else {
+        return vec![];
+    };
+    let Some(measurement) = case
+        .measured
+        .as_ref()
+        .filter(|m| m.samples >= 5 && m.dropped_edges == 0 && m.invalid_edges == 0)
+    else {
+        return vec![];
+    };
+    [
+        ("pwm_frequency", measurement.frequency_hz, "Hz"),
+        ("pwm_pulse", measurement.high_us, "us"),
+    ]
+    .into_iter()
+    .map(
+        |(quantity, value, unit)| esc_diagnostics::Observation::Measurement {
+            quantity: quantity.into(),
+            value,
+            unit: unit.into(),
+            sensor: format!(
+                "GPIO32 MCPWM capture run {} case {}; MCU clock, not ESC acceptance",
+                progress.run_id, case.index
+            ),
+            independent: true,
+        },
+    )
+    .collect()
+}
 fn log(
     s: &Arc<Mutex<Snapshot>>,
     category: &str,
@@ -86,71 +181,205 @@ fn log(
     response: Option<Response>,
 ) {
     let mut s = s.lock().unwrap();
-    s.history.push(Log {
+    let log = Log {
         monotonic_ms: crate::store::monotonic_ms(),
         timestamp_ms: timestamp(),
         category: category.into(),
         level: level.into(),
         message,
         response,
-    });
-    if s.history.len() > 400 {
-        s.history.remove(0);
+    };
+    s.protocol_history.push(log.clone());
+    if s.protocol_history.len() > 400 {
+        s.protocol_history.remove(0);
+    }
+    if !["heartbeat", "telemetry", "poll"].contains(&category)
+        || level == "error"
+        || level == "warning"
+    {
+        s.history.push(log);
+        if s.history.len() > 400 {
+            s.history.remove(0);
+        }
+    }
+}
+fn serial_line(snapshot: &Arc<Mutex<Snapshot>>, line: String) {
+    if line.starts_with("Discarded serial frame:") {
+        let count = {
+            let mut state = snapshot.lock().unwrap();
+            state.health.rejected_frames += 1;
+            state.health.last_frame_rejection_ms = Some(timestamp());
+            state.health.last_frame_rejection = Some(line.clone());
+            state.health.rejected_frames
+        };
+        if count == 1 || count.is_multiple_of(10) {
+            log(
+                snapshot,
+                "serial",
+                "warning",
+                format!("{line}; rejected frame count {count}"),
+                None,
+            );
+        }
+    } else {
+        let level = if line.contains("E (") {
+            "error"
+        } else if line.contains("W (") {
+            "warning"
+        } else {
+            "info"
+        };
+        log(snapshot, "serial", level, line, None);
     }
 }
 fn update(s: &Arc<Mutex<Snapshot>>, r: Response) {
     let mut state = s.lock().unwrap();
-    state.telemetry = Some(r.telemetry.clone());
-    if let Some(d) = &r.device {
-        state.device = Some(d.clone());
-    }
-    if r.id.is_some() && r.ok {
-        state.last_ack = r.id;
-        if let Some(request) = state
-            .history
+    let request = r.id.and_then(|id| {
+        state
+            .protocol_history
             .iter()
             .rev()
-            .filter(|l| l.category == "command")
+            .filter(|l| ["command", "heartbeat", "poll"].contains(&l.category.as_str()))
             .filter_map(|l| serde_json::from_str::<Request>(&l.message).ok())
-            .find(|q| Some(q.id) == r.id)
+            .find(|q| q.id == id)
+    });
+    if request
+        .as_ref()
+        .is_some_and(|q| matches!(q.command, Operation::PwmSelfTest { .. }))
+    {
+        state.pwm_test_pending = false;
+    }
+    let heartbeat = request
+        .as_ref()
+        .is_some_and(|q| matches!(q.command, Operation::Esc(Command::Heartbeat)));
+    let poll = request
+        .as_ref()
+        .is_some_and(|q| matches!(q.command, Operation::PwmSelfTestStatus { .. }));
+    let changed = state.telemetry.as_ref().is_none_or(|old| {
+        old.state != r.telemetry.state
+            || old.signal != r.telemetry.signal
+            || old.pulse_us != r.telemetry.pulse_us
+            || old.config != r.telemetry.config
+            || old.ramping != r.telemetry.ramping
+    });
+    state.telemetry = Some(r.telemetry.clone());
+    if let Some(probe) = &r.gy91 {
+        state.gy91 = Some(probe.clone());
+    }
+    if let Some(device) = &r.device {
+        state.device = Some(device.clone());
+    }
+    if heartbeat {
+        if r.ok {
+            state.health.heartbeats_ok += 1;
+            state.health.last_heartbeat_ms = Some(timestamp());
+        } else {
+            state.health.heartbeat_errors += 1;
+        }
+    }
+    let test_changed = r.pwm_test.as_ref().is_some_and(|p| {
+        state.pwm_test.as_ref().is_none_or(|old| {
+            old.run_id != p.run_id || old.phase != p.phase || old.completed != p.completed
+        })
+    });
+    if let Some(progress) = &r.pwm_test {
+        if state
+            .pwm_test
+            .as_ref()
+            .is_none_or(|old| old.run_id != progress.run_id)
         {
-            if !matches!(request.command, Operation::Esc(Command::Heartbeat)) {
-                state.last_command = serde_json::to_string(&request.command).ok();
-            }
+            state.pwm_cases.clear();
+        }
+        state.pwm_test = Some(progress.clone());
+    }
+    if let Some(case) = &r.pwm_case {
+        state.pwm_cases.retain(|old| old.index != case.index);
+        state.pwm_cases.push(case.clone());
+        state.pwm_cases.sort_by_key(|c| c.index);
+    }
+    if r.ok && r.id.is_some() {
+        state.last_ack = r.id;
+        if !heartbeat && !poll {
+            state.last_command = request
+                .as_ref()
+                .and_then(|q| serde_json::to_string(&q.command).ok());
         }
     }
     if !r.ok {
         state.error = Some(r.message.clone());
     }
     drop(state);
-    log(
-        s,
-        if r.id.is_some() {
-            "response"
-        } else {
-            "telemetry"
-        },
-        if r.ok { "info" } else { "error" },
-        r.message.clone(),
-        Some(r),
-    );
+    if !r.ok {
+        log(s, "response", "error", r.message.clone(), Some(r));
+    } else if test_changed {
+        let progress = r.pwm_test.as_ref().unwrap();
+        log(
+            s,
+            "pwm_self_test",
+            "info",
+            format!(
+                "Isolated PWM {}: {}/{} points; output requested {}",
+                progress.phase, progress.completed, progress.total, progress.output_enabled
+            ),
+            Some(r),
+        );
+    } else if changed {
+        log(
+            s,
+            "state",
+            "info",
+            format!(
+                "Controller {:?}; signal {}; pulse {} µs; {} Hz",
+                r.telemetry.state,
+                r.telemetry.signal,
+                r.telemetry.pulse_us,
+                r.telemetry.config.frequency
+            ),
+            Some(r),
+        );
+    } else if heartbeat {
+        log(
+            s,
+            "heartbeat",
+            "info",
+            "Heartbeat acknowledged".into(),
+            Some(r),
+        );
+    } else if poll {
+        log(s, "poll", "info", r.message.clone(), Some(r));
+    } else {
+        log(
+            s,
+            if r.id.is_some() {
+                "response"
+            } else {
+                "telemetry"
+            },
+            "info",
+            r.message.clone(),
+            Some(r),
+        );
+    }
 }
+
 pub fn needs_consent(op: &Operation) -> bool {
     matches!(
         op,
-        Operation::Configure {
-            confirm_extended_range: true,
-            ..
-        } | Operation::Esc(
-            Command::Arm
-                | Command::ConfirmArmed
-                | Command::Pwm(_)
-                | Command::Ramp(..)
-                | Command::Calibrate
-                | Command::ConfirmCalibration
-                | Command::ConfirmRange
-                | Command::Signal(true)
-        )
+        Operation::PwmSelfTest { .. }
+            | Operation::Configure {
+                confirm_extended_range: true,
+                ..
+            }
+            | Operation::Esc(
+                Command::Arm
+                    | Command::ConfirmArmed
+                    | Command::Pwm(_)
+                    | Command::Ramp(..)
+                    | Command::Calibrate
+                    | Command::ConfirmCalibration
+                    | Command::ConfirmRange
+                    | Command::Signal(true)
+            )
     )
 }
 enum Action {
@@ -193,7 +422,7 @@ impl Connection {
                 port: serialport::new(target, 115200)
                     .timeout(Duration::from_millis(10))
                     .open()?,
-                decoder: LineDecoder::with_limit(4096),
+                decoder: LineDecoder::with_utf8_limit(esc_protocol::MAX_LINE),
             }
         };
         let (tx, rx) = mpsc::sync_channel(32);
@@ -236,7 +465,27 @@ impl Connection {
             self.emergency_stop();
             return Ok(());
         }
-        self.send(Action::Operation(op))
+        let starting = matches!(op, Operation::PwmSelfTest { .. });
+        if starting {
+            let mut state = self.snapshot.lock().unwrap();
+            if state.experiment.active {
+                bail!("Stop the active experiment before isolated testing");
+            }
+            if state.pwm_test_pending
+                || state
+                    .pwm_test
+                    .as_ref()
+                    .is_some_and(|p| p.active || state.pwm_cases.len() < p.completed)
+            {
+                bail!("An isolated test is pending or active");
+            }
+            state.pwm_test_pending = true;
+        }
+        let result = self.send(Action::Operation(op));
+        if starting && result.is_err() {
+            self.snapshot.lock().unwrap().pwm_test_pending = false;
+        }
+        result
     }
     fn send(&self, a: Action) -> Result<()> {
         if self.done.load(Ordering::SeqCst) {
@@ -245,6 +494,9 @@ impl Connection {
         self.tx
             .try_send(a)
             .map_err(|e| anyhow!("Command queue unavailable: {e}"))
+    }
+    pub fn stop_pending(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
     }
     pub fn emergency_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -367,6 +619,7 @@ impl Transport {
                                 match line {
                                     Ok(line) => match serde_json::from_str::<Response>(&line) {
                                         Ok(response) => out.push(response),
+                                        Err(error) if line.trim_start().starts_with('{') => raw(format!("Discarded serial frame: invalid response JSON: {error}")),
                                         Err(_) => raw(line),
                                     },
                                     Err(e) => raw(format!("Discarded serial frame: {e}")),
@@ -441,9 +694,17 @@ fn send(
         id: *id,
         command: op,
     };
+    let category = if matches!(request.command, Operation::Esc(Command::Heartbeat)) {
+        c.snapshot.lock().unwrap().health.heartbeats_sent += 1;
+        "heartbeat"
+    } else if matches!(request.command, Operation::PwmSelfTestStatus { .. }) {
+        "poll"
+    } else {
+        "command"
+    };
     log(
         &c.snapshot,
-        "command",
+        category,
         "info",
         serde_json::to_string(&request)?,
         None,
@@ -477,6 +738,8 @@ fn work_inner(
     let mut heartbeat = true;
     let mut last_heartbeat = 0;
     let mut last_telemetry = 0;
+    let mut last_pwm_poll = 0;
+    let mut saved_pwm_run = None;
     let mut last_seen = Instant::now();
     let mut handshake = send(t, c, &mut pending, &mut id, Operation::Handshake, 0)?;
     let mut handshake_sent = 0;
@@ -510,9 +773,7 @@ fn work_inner(
         if periodic {
             last_telemetry = now;
         }
-        for response in t.poll(now, periodic, |line| {
-            log(&c.snapshot, "serial", "info", line, None)
-        })? {
+        for response in t.poll(now, periodic, |line| serial_line(&c.snapshot, line))? {
             if response.version != VERSION
                 || response
                     .device
@@ -564,6 +825,13 @@ fn work_inner(
                 now,
             );
             finish(c, &mut runner, store, "communications-lost")?;
+            let health = c.snapshot.lock().unwrap().health.clone();
+            if health
+                .last_frame_rejection_ms
+                .is_some_and(|last| timestamp().saturating_sub(last) <= 3000)
+            {
+                bail!("Serial framing error: {} rejected frames; {}. STOP requested; reconnect with the ESC disconnected. Check desktop/firmware wire encoding before assuming USB or PWM failure",health.rejected_frames,health.last_frame_rejection.as_deref().unwrap_or("invalid serial data"));
+            }
             bail!("Serial acknowledgement/telemetry timeout; device watchdog must stop output");
         }
         let connected = c.snapshot.lock().unwrap().connected;
@@ -589,6 +857,62 @@ fn work_inner(
                 now,
             )?;
             last_heartbeat = now;
+        }
+        let (pwm_progress, pwm_cases) = {
+            let s = c.snapshot.lock().unwrap();
+            (s.pwm_test.clone(), s.pwm_cases.clone())
+        };
+        if let Some(progress) = pwm_progress {
+            if (progress.active || pwm_cases.len() < progress.completed)
+                && now.saturating_sub(last_pwm_poll) >= 750
+            {
+                let next = (0..progress.completed)
+                    .find(|index| !pwm_cases.iter().any(|case| case.index == *index))
+                    .unwrap_or(progress.completed)
+                    .min(255) as u8;
+                send(
+                    t,
+                    c,
+                    &mut pending,
+                    &mut id,
+                    Operation::PwmSelfTestStatus { case_index: next },
+                    now,
+                )?;
+                last_pwm_poll = now;
+            }
+            if !progress.active
+                && pwm_cases.len() == progress.completed
+                && saved_pwm_run != Some(progress.run_id)
+            {
+                let root = store.root.join("pwm-tests");
+                std::fs::create_dir_all(&root)?;
+                crate::acoustics::write_new(
+                    root.join(format!(
+                        "{}-{}-{}.json",
+                        timestamp(),
+                        c.view().connection_id,
+                        progress.run_id
+                    )),
+                    &serde_json::json!({"controller":c.view().device,"progress":progress,"cases":pwm_cases,"measured":!c.view().simulated,"limitations":"GPIO32 edge timing shares the MCU clock; no ESC voltage/arming/rotation verified"}),
+                )?;
+                saved_pwm_run = Some(progress.run_id);
+                log(
+                    &c.snapshot,
+                    "pwm_self_test",
+                    if progress.verdict == "fail" {
+                        "error"
+                    } else if progress.verdict == "inconclusive" {
+                        "warning"
+                    } else {
+                        "info"
+                    },
+                    format!(
+                        "PWM loopback {}: {} captured cases; {}",
+                        progress.verdict, progress.completed, progress.message
+                    ),
+                    None,
+                );
+            }
         }
         if let Ok(action) = rx.try_recv() {
             match action {
@@ -919,5 +1243,186 @@ mod tests {
         assert_eq!(results[0].observations.len(), 1);
         c.disconnect();
         c.wait_closed().unwrap();
+    }
+    #[test]
+    fn bounded_motor_trial_returns_to_minimum_and_keeps_session_alive_for_observation() {
+        let c = Connection::connect("simulator", false, store()).unwrap();
+        wait(&c, |s| s.connected);
+        let mut experiment = crate::experiments::templates().remove(5);
+        for step in &mut experiment.steps {
+            match step {
+                Step::Configure { config } => config.arming_duration_ms = 100,
+                Step::Wait { ms } => *ms = if *ms == 5000 { 100 } else { 150 },
+                _ => (),
+            }
+        }
+        c.start(experiment, true).unwrap();
+        wait(&c, |s| s.experiment.confirm_armed);
+        assert!(c
+            .resume("not confirmed".into(), String::new(), false)
+            .is_err());
+        c.resume(
+            "Explicit simulated arming observation".into(),
+            "SIMULATION".into(),
+            true,
+        )
+        .unwrap();
+        wait(&c, |s| {
+            s.telemetry
+                .as_ref()
+                .is_some_and(|t| t.state == State::Running && t.pulse_us == 1010)
+        });
+        wait(&c, |s| {
+            s.experiment.waiting.is_some() && !s.experiment.confirm_armed
+        });
+        let heartbeats = c.view().health.heartbeats_ok;
+        wait(&c, |s| s.health.heartbeats_ok >= heartbeats + 3);
+        let snapshot = c.view();
+        let telemetry = snapshot.telemetry.unwrap();
+        assert!(snapshot.connected && snapshot.experiment.active && telemetry.signal);
+        assert_eq!(telemetry.state, State::Ready);
+        assert_eq!(telemetry.pulse_us, 1000);
+        c.emergency_stop();
+        wait(&c, |s| {
+            !s.experiment.active
+                && s.telemetry
+                    .as_ref()
+                    .is_some_and(|t| t.state == State::EmergencyStop)
+        });
+        c.disconnect();
+        c.wait_closed().unwrap();
+    }
+    #[test]
+    fn routine_protocol_noise_is_aggregated_and_errors_remain_visible() {
+        let state = Arc::new(Mutex::new(Snapshot::default()));
+        let mut device = Device::new(Capabilities::new(true, "test", "test"));
+        update(
+            &state,
+            device.handle(
+                Request {
+                    version: VERSION,
+                    id: 1,
+                    command: Operation::Handshake,
+                },
+                0,
+            ),
+        );
+        for id in 2..102 {
+            let request = Request {
+                version: VERSION,
+                id,
+                command: Operation::Esc(Command::Heartbeat),
+            };
+            state.lock().unwrap().health.heartbeats_sent += 1;
+            log(
+                &state,
+                "heartbeat",
+                "info",
+                serde_json::to_string(&request).unwrap(),
+                None,
+            );
+            update(&state, device.handle(request, id));
+            update(&state, device.tick(id));
+        }
+        let s = state.lock().unwrap();
+        assert_eq!(s.health.heartbeats_ok, 100);
+        assert!(s.history.len() < 5);
+        assert!(s.protocol_history.len() > 100);
+        drop(s);
+        let mut error = device.response(
+            Some(102),
+            200,
+            Err((
+                esc_protocol::ErrorCode::HardwareFault,
+                "capture error".into(),
+            )),
+            false,
+        );
+        error.ok = false;
+        update(&state, error);
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .history
+                .iter()
+                .filter(|entry| entry.level == "error")
+                .count(),
+            1
+        );
+    }
+    #[test]
+    fn native_loopback_timing_evidence_requires_complete_non_simulated_matching_results() {
+        let mut caps = Capabilities::new(false, "test", "test");
+        caps.features.push(esc_core::pwm_test::FEATURE.into());
+        let device = Device::new(caps.clone());
+        let mut snapshot = Snapshot {
+            device: Some(caps),
+            telemetry: Some(esc_protocol::telemetry(&device.esc, 0, false)),
+            ..Default::default()
+        };
+        snapshot.pwm_test = Some(esc_core::pwm_test::Progress {
+            run_id: 1,
+            active: false,
+            phase: "completed".into(),
+            completed: 15,
+            total: 15,
+            output_enabled: false,
+            input_pin: 32,
+            capture_hz: 80_000_000,
+            verdict: "pass".into(),
+            message: "Synthetic algorithm fixture, no physical device".into(),
+        });
+        for (index, point) in esc_core::pwm_test::POINTS.iter().enumerate() {
+            let period = 80_000_000 / point.frequency_hz;
+            let high = (esc_core::config::pulse_to_duty(point.pulse_us, point.frequency_hz, 16)
+                .unwrap() as f64
+                / 65536.
+                * period as f64)
+                .round() as u32;
+            let mut capture = esc_core::pwm_test::Accumulator::new(80_000_000, *point);
+            for n in 0..=point.frequency_hz / 2 {
+                capture.push(esc_core::pwm_test::Edge {
+                    ticks: n * period,
+                    high: true,
+                });
+                capture.push(esc_core::pwm_test::Edge {
+                    ticks: n * period + high,
+                    high: false,
+                });
+            }
+            snapshot.pwm_cases.push(capture.finish(index, 500, 0, 0));
+        }
+        assert_eq!(loopback_measurements(&snapshot).len(), 2);
+        snapshot.pwm_test.as_mut().unwrap().input_pin = 34;
+        assert!(loopback_measurements(&snapshot).is_empty());
+        snapshot.pwm_test.as_mut().unwrap().input_pin = 32;
+        snapshot.simulated = true;
+        assert!(loopback_measurements(&snapshot).is_empty());
+        snapshot.simulated = false;
+        snapshot.telemetry.as_mut().unwrap().config.frequency = 60;
+        assert!(loopback_measurements(&snapshot).is_empty());
+        snapshot.telemetry.as_mut().unwrap().config.frequency = 50;
+        snapshot.pwm_cases[0]
+            .measured
+            .as_mut()
+            .unwrap()
+            .dropped_edges = 1;
+        assert!(loopback_measurements(&snapshot).is_empty());
+    }
+    #[test]
+    fn framing_errors_are_counted_and_coalesced_without_hiding_diagnostics() {
+        let state = Arc::new(Mutex::new(Snapshot::default()));
+        for _ in 0..21 {
+            serial_line(
+                &state,
+                "Discarded serial frame: invalid UTF-8 serial frame".into(),
+            );
+        }
+        let snapshot = state.lock().unwrap();
+        assert_eq!(snapshot.health.rejected_frames, 21);
+        assert_eq!(snapshot.history.len(), 3);
+        assert!(snapshot.history.iter().all(|line| line.level == "warning"));
+        assert!(snapshot.health.last_frame_rejection_ms.is_some());
     }
 }

@@ -28,6 +28,8 @@ pub fn timestamp() -> u64 {
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     #[serde(default)]
+    pub experiment_evidence: Vec<esc_diagnostics::feedback::ResultRecord>,
+    #[serde(default)]
     pub battery: Option<esc_diagnostics::Battery>,
     #[serde(default)]
     pub device: Option<esc_protocol::Capabilities>,
@@ -48,6 +50,7 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            experiment_evidence: vec![],
             battery: None,
             device: None,
             review: None,

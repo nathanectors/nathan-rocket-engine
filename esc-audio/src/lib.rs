@@ -1,4 +1,5 @@
 //! Observational acoustic measurements. A tone is never proof of ESC arming or its source.
+pub mod behaviour;
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
 use std::{io::Cursor, sync::Arc};
@@ -19,14 +20,14 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            minimum_rms: 0.015,
-            noise_multiplier: 3.5,
-            tonal_fraction: 0.6,
-            minimum_beep_ms: 60.,
+            minimum_rms: 0.004,
+            noise_multiplier: 2.0,
+            tonal_fraction: 0.35,
+            minimum_beep_ms: 25.,
             gap_ms: 45.,
             long_beep_ms: 350.,
-            minimum_hz: 180.,
-            maximum_hz: 8000.,
+            minimum_hz: 80.,
+            maximum_hz: 20000.,
         }
     }
 }
@@ -35,11 +36,11 @@ impl Settings {
         for (value, low, high, name) in [
             (self.minimum_rms, 0.0001, 0.5, "RMS threshold"),
             (self.noise_multiplier, 1.5, 20., "Noise multiplier"),
-            (self.tonal_fraction, 0.5, 0.95, "Tonal fraction"),
-            (self.minimum_beep_ms, 30., 500., "Minimum tone duration"),
+            (self.tonal_fraction, 0.25, 0.95, "Tonal fraction"),
+            (self.minimum_beep_ms, 10., 500., "Minimum tone duration"),
             (self.gap_ms, 10., 200., "Silence gap"),
             (self.long_beep_ms, 100., 2000., "Long tone threshold"),
-            (self.minimum_hz, 80., 2000., "Minimum frequency"),
+            (self.minimum_hz, 40., 2000., "Minimum frequency"),
             (self.maximum_hz, 2000., 20000., "Maximum frequency"),
         ] {
             if !value.is_finite() || value < low || value > high {
@@ -54,14 +55,32 @@ impl Settings {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Beep {
+    #[serde(default)]
+    pub continuity: f32,
+    #[serde(default)]
+    pub confidence: f32,
+    #[serde(default)]
+    pub snr_db: f32,
     pub start_ms: f32,
     pub duration_ms: f32,
     pub frequency_hz: f32,
     pub silence_before_ms: f32,
     pub long: bool,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpectralFrame {
+    pub time_ms: f32,
+    pub db: Vec<f32>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Analysis {
+    pub behaviour: Option<Box<behaviour::Classification>>,
+    pub sample_count: u64,
+    pub peak: f32,
+    pub recording_rms: f32,
+    pub clipped_samples: u64,
+    pub spectrogram: Vec<SpectralFrame>,
     pub sample_rate: u32,
     pub duration_ms: f32,
     pub rms: f32,
@@ -79,6 +98,8 @@ struct Active {
     end: u64,
     frequency: f32,
     frames: u32,
+    confidence: f32,
+    snr: f32,
 }
 pub struct Analyzer {
     rate: u32,
@@ -89,6 +110,8 @@ pub struct Analyzer {
     total: u64,
     active: Option<Active>,
     result: Analysis,
+    energy: f64,
+    spectral_stride: u64,
 }
 impl Analyzer {
     pub fn new(rate: u32, settings: Settings) -> Result<Self, String> {
@@ -103,6 +126,8 @@ impl Analyzer {
             pending: vec![],
             offset: 0,
             total: 0,
+            energy: 0.,
+            spectral_stride: 8,
             active: None,
             result: Analysis {
                 sample_rate: rate,
@@ -113,6 +138,13 @@ impl Analyzer {
     }
     pub fn push(&mut self, samples: &[f32]) {
         self.total += samples.len() as u64;
+        for sample in samples.iter().copied().filter(|s| s.is_finite()) {
+            self.result.peak = self.result.peak.max(sample.abs());
+            self.energy += (sample as f64).powi(2);
+            self.result.clipped_samples += u64::from(sample.abs() >= 0.995);
+        }
+        self.result.sample_count = self.total;
+        self.result.recording_rms = (self.energy / self.total.max(1) as f64).sqrt() as f32;
         self.pending.extend(
             samples
                 .iter()
@@ -155,6 +187,21 @@ impl Analyzer {
             .max_by(|a, b| power[*a].total_cmp(&power[*b]))
             .unwrap_or(1);
         let concentrated = power[peak - 1..=peak + 1].iter().sum::<f32>() / total;
+        // Estimate broadband noise from the spectral median, not rejected tone RMS.
+        let mut distribution = power[1..].to_vec();
+        distribution.sort_by(f32::total_cmp);
+        let noise_fraction = (distribution[distribution.len() / 2] / std::f32::consts::LN_2
+            * (SIZE / 2) as f32
+            / total)
+            .clamp(0., 1.);
+        let noise = rms * noise_fraction.sqrt();
+        self.result.noise_rms = self.result.noise_rms * 0.8 + noise.max(1e-7) * 0.2;
+        let second = (low..=high)
+            .filter(|i| i.abs_diff(peak) > 3)
+            .max_by(|a, b| power[*a].total_cmp(&power[*b]))
+            .unwrap_or(peak);
+        let ratio = second.max(peak) as f32 / second.min(peak).max(1) as f32;
+        let unrelated = power[second] > power[peak] * 0.4 && (ratio - ratio.round()).abs() > 0.12;
         let denominator = power[peak - 1] - 2. * power[peak] + power[peak + 1];
         let adjustment = if denominator.abs() > 1e-12 {
             (0.5 * (power[peak - 1] - power[peak + 1]) / denominator).clamp(-0.5, 0.5)
@@ -162,42 +209,68 @@ impl Analyzer {
             0.
         };
         let frequency = (peak as f32 + adjustment) * self.rate as f32 / SIZE as f32;
+        let holding = self.active.is_some();
         let tonal = rms
             >= self
                 .settings
                 .minimum_rms
                 .max(self.result.noise_rms * self.settings.noise_multiplier)
-            && concentrated >= self.settings.tonal_fraction
+                * if holding { 0.7 } else { 1. }
+            && !unrelated
+            && concentrated >= self.settings.tonal_fraction * if holding { 0.8 } else { 1. }
             && frequency >= self.settings.minimum_hz
             && frequency <= self.settings.maximum_hz;
         self.result.rms = rms;
         self.result.dominant_hz = tonal.then_some(frequency);
         self.result.waveform = frame
             .chunks(8)
-            .map(|v| v.iter().sum::<f32>() / v.len() as f32)
+            .map(|v| {
+                v.iter()
+                    .copied()
+                    .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+                    .unwrap_or(0.)
+            })
             .collect();
         self.result.spectrum = power
             .chunks(8)
             .map(|v| (v.iter().sum::<f32>() / total).sqrt())
             .collect();
-        if !tonal {
-            self.result.noise_rms = self.result.noise_rms * 0.98 + rms.min(0.1) * 0.02;
+        if (self.offset / HOP as u64).is_multiple_of(self.spectral_stride) {
+            if self.result.spectrogram.len() >= 256 {
+                self.result.spectrogram =
+                    self.result.spectrogram.iter().step_by(2).cloned().collect();
+                self.spectral_stride *= 2;
+            }
+            self.result.spectrogram.push(SpectralFrame {
+                time_ms: self.ms(self.offset),
+                db: power
+                    .chunks(8)
+                    .map(|v| 10. * (v.iter().sum::<f32>() / total).max(1e-8).log10())
+                    .collect(),
+            });
         }
         if tonal {
             if self.active.as_ref().is_some_and(|a| {
-                (a.frequency / a.frames as f32 - frequency).abs() > (frequency * 0.13).max(90.)
+                let prior = a.frequency / a.frames as f32;
+                let ratio = prior.max(frequency) / prior.min(frequency).max(1.);
+                let harmonic = (ratio - ratio.round()).abs() < 0.06 && ratio <= 4.;
+                (prior - frequency).abs() > (frequency * 0.13).max(90.) && !harmonic
             }) {
                 self.finish_beep();
             }
             let active = self.active.get_or_insert(Active {
-                start: self.offset,
-                end: self.offset,
+                start: self.offset + SIZE as u64 / 2,
+                end: self.offset + SIZE as u64 / 2,
                 frequency: 0.,
                 frames: 0,
+                confidence: 0.,
+                snr: 0.,
             });
-            active.end = self.offset + SIZE as u64;
+            active.end = self.offset + (SIZE / 2 + HOP) as u64;
             active.frequency += frequency;
             active.frames += 1;
+            active.confidence += concentrated;
+            active.snr += 20. * (rms / self.result.noise_rms.max(1e-7)).max(1.).log10();
         } else if self
             .active
             .as_ref()
@@ -218,6 +291,11 @@ impl Analyzer {
                     .map(|b| b.start_ms + b.duration_ms)
                     .unwrap_or(0.);
                 self.result.beeps.push(Beep {
+                    continuity: ((active.frames as f32 * HOP as f32)
+                        / (active.end - active.start).max(1) as f32)
+                        .min(1.),
+                    confidence: active.confidence / active.frames as f32,
+                    snr_db: active.snr / active.frames as f32,
                     start_ms: start,
                     duration_ms: duration,
                     frequency_hz: active.frequency / active.frames as f32,
@@ -280,7 +358,9 @@ fn describe(a: &mut Analysis) {
     let words = [
         "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
     ];
-    a.summary = if n == 0 {
+    a.summary = if n > 8 {
+        format!("{} tonal segments; {}. Acoustic source and physical motor behaviour remain unverified.",n,if a.repeating_unit.is_some(){"repeating structure detected"}else{"no consistent repetition"})
+    } else if n == 0 {
         "No qualifying tonal beeps detected. Silence does not establish arming or a fault.".into()
     } else {
         format!("Detected {}. Meaning unknown without applicable evidence; sound alone cannot confirm arming.",groups.iter().map(|(count,long)| format!("{} {} tone{}",words.get(*count).map(|v|v.to_string()).unwrap_or_else(||count.to_string()),if *long {"long"} else {"short"},if *count==1 {""} else {"s"})).collect::<Vec<_>>().join(" followed by "))
@@ -405,6 +485,7 @@ pub fn fixture(name: &str, rate: u32) -> Vec<f32> {
         |v: &mut Vec<f32>, seconds: f32| v.resize(v.len() + (seconds * rate as f32) as usize, 0.);
     silence(&mut out, 0.2);
     let tones: Vec<(f32, f32)> = match name {
+        "quiet-short" => vec![(16000., 0.03); 3],
         "single" => vec![(1000., 0.15)],
         "three" => vec![(1000., 0.15); 3],
         "three-long" => vec![(1000., 0.15), (1000., 0.15), (1000., 0.15), (1400., 0.6)],
@@ -415,7 +496,10 @@ pub fn fixture(name: &str, rate: u32) -> Vec<f32> {
     };
     for (hz, duration) in tones {
         for n in 0..(duration * rate as f32) as usize {
-            out.push(0.25 * (std::f32::consts::TAU * hz * n as f32 / rate as f32).sin());
+            out.push(
+                (if name == "quiet-short" { 0.006 } else { 0.25 })
+                    * (std::f32::consts::TAU * hz * n as f32 / rate as f32).sin(),
+            );
         }
         silence(&mut out, 0.18);
     }
@@ -514,4 +598,279 @@ mod tests {
         assert!(Analyzer::new(48000, bad).is_err());
         assert!(Analyzer::new(1, Settings::default()).is_err());
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Candidate {
+    pub settings: Settings,
+    pub count: usize,
+    pub score: f32,
+    pub mean_confidence: f32,
+    pub reason: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfflineReport {
+    pub analysis: Analysis,
+    pub settings: Settings,
+    pub candidates: Vec<Candidate>,
+    pub finding: String,
+}
+pub fn analyze(samples: &[f32], rate: u32, settings: Settings) -> Result<Analysis, String> {
+    analyze_with_cancel(
+        samples,
+        rate,
+        settings,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+pub fn analyze_with_cancel(
+    samples: &[f32],
+    rate: u32,
+    settings: Settings,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<Analysis, String> {
+    let mut analyzer = Analyzer::new(rate, settings)?;
+    // Bound streaming work; never repeatedly shift an entire 60-second recording.
+    for block in samples.chunks(4096) {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Analysis cancelled".into());
+        }
+        analyzer.push(block);
+    }
+    analyzer.finish();
+    let mut analysis = analyzer.analysis();
+    analysis.behaviour = Some(Box::new(behaviour::classify(
+        samples,
+        rate,
+        &analysis,
+        &behaviour::Settings::default(),
+        cancelled,
+    )?));
+    Ok(analysis)
+}
+pub fn optimize(samples: &[f32], rate: u32) -> Result<OfflineReport, String> {
+    optimize_with_cancel(samples, rate, &std::sync::atomic::AtomicBool::new(false))
+}
+pub fn optimize_with_cancel(
+    samples: &[f32],
+    rate: u32,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<OfflineReport, String> {
+    if samples.len() > rate as usize * 61 {
+        return Err("Reanalysis is limited to 60-second recordings".into());
+    }
+    let mut settings = vec![Settings::default()];
+    for (floor, multiplier, tonality, duration) in [
+        (0.0003, 1.5, 0.3, 12.),
+        (0.001, 2., 0.4, 20.),
+        (0.004, 3., 0.55, 40.),
+        (0.01, 3.5, 0.6, 60.),
+    ] {
+        settings.push(Settings {
+            minimum_rms: floor,
+            noise_multiplier: multiplier,
+            tonal_fraction: tonality,
+            minimum_beep_ms: duration,
+            gap_ms: 20.,
+            minimum_hz: 40.,
+            maximum_hz: 20000.,
+            ..Settings::default()
+        });
+    }
+    settings.push(Settings {
+        gap_ms: 120.,
+        ..Settings::default()
+    });
+    settings.push(Settings {
+        gap_ms: 180.,
+        minimum_rms: 0.001,
+        noise_multiplier: 1.5,
+        tonal_fraction: 0.3,
+        ..Settings::default()
+    });
+    let mut candidates = vec![];
+    let mut best = None;
+    let mut best_score = -1.;
+    for parameters in settings {
+        let analysis = analyze_with_cancel(samples, rate, parameters.clone(), cancelled)?;
+        let confidence = analysis.beeps.iter().map(|b| b.confidence).sum::<f32>()
+            / analysis.beeps.len().max(1) as f32;
+        let reliable = analysis
+            .beeps
+            .iter()
+            .filter(|b| b.snr_db >= 6. && b.confidence >= 0.3)
+            .count();
+        let density = analysis.beeps.len() as f32 / (analysis.duration_ms / 1000.).max(1.);
+        let continuity = analysis.beeps.iter().map(|b| b.continuity).sum::<f32>()
+            / analysis.beeps.len().max(1) as f32;
+        let score = ((if reliable > 0 { 1. } else { 0. }) + confidence + continuity
+            - density * 0.005)
+            .max(0.);
+        candidates.push(Candidate {settings:parameters.clone(),count:analysis.beeps.len(),score,mean_confidence:confidence,reason:format!("{reliable} segments meet SNR/confidence checks; source and ESC meaning remain unknown")});
+        if score > best_score {
+            best_score = score;
+            best = Some((analysis, parameters));
+        }
+    }
+    let (analysis, settings) = best.ok_or("No supported analysis candidates")?;
+    let finding=if analysis.sample_count==0 {"No input samples. Check input device and permission."} else if analysis.peak<0.0001 {"Samples reached the backend but contain digital silence or an extremely quiet input. Check the selected microphone and input gain."} else if analysis.clipped_samples>analysis.sample_count/100 {"Audio is clipping. Lower microphone gain or move it away; reanalysis cannot restore clipped samples."} else if analysis.beeps.is_empty() {"Valid audio is present but no reliable tonal segments were found across the candidate settings. Inspect playback and the spectrogram; these sounds may be brief, noisy or non-tonal."} else {"Automatic software-only analysis recovered tonal segments. Verify them by playback and the spectrogram; detected tones do not establish ESC acceptance or arming."}.into();
+    Ok(OfflineReport {
+        analysis,
+        settings,
+        candidates,
+        finding,
+    })
+}
+pub fn decode_wav(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
+    let mut reader = hound::WavReader::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let spec = reader.spec();
+    if spec.channels == 0
+        || !(8000..=192000).contains(&spec.sample_rate)
+        || reader.duration() > spec.sample_rate * 61
+    {
+        return Err("Unsupported or oversized recording".into());
+    }
+    let interleaved = match spec.sample_format {
+        hound::SampleFormat::Float => reader
+            .samples::<f32>()
+            .map(|v| v.map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?,
+        hound::SampleFormat::Int => {
+            let scale = 2f32.powi(spec.bits_per_sample as i32 - 1);
+            reader
+                .samples::<i32>()
+                .map(|v| v.map(|v| v as f32 / scale).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+    };
+    Ok((
+        mono_input(&interleaved, spec.channels as usize),
+        spec.sample_rate,
+    ))
+}
+
+/// Preserve an active channel instead of cancelling opposite-polarity microphone channels.
+pub fn mono_input(interleaved: &[f32], channels: usize) -> Vec<f32> {
+    if channels == 0 || channels > 32 {
+        return vec![];
+    }
+    let selected = (0..channels)
+        .max_by(|a, b| {
+            let energy = |ch: usize| {
+                interleaved
+                    .chunks_exact(channels)
+                    .map(|f| if f[ch].is_finite() { f[ch].abs() } else { 0. })
+                    .sum::<f32>()
+            };
+            energy(*a).total_cmp(&energy(*b))
+        })
+        .unwrap_or(0);
+    interleaved
+        .chunks_exact(channels)
+        .map(|f| {
+            if f[selected].is_finite() {
+                f[selected].clamp(-1., 1.)
+            } else {
+                0.
+            }
+        })
+        .collect()
+}
+pub fn playback_sample(
+    samples: &[f32],
+    input_rate: u32,
+    output_rate: u32,
+    frame: u64,
+) -> Option<f32> {
+    if input_rate == 0 || output_rate == 0 {
+        return None;
+    }
+    let position = frame as f64 * input_rate as f64 / output_rate as f64;
+    let index = position as usize;
+    let a = *samples.get(index)?;
+    let b = *samples.get(index + 1).unwrap_or(&a);
+    let value = a + (b - a) * (position - index as f64) as f32;
+    Some(if value.is_finite() {
+        value.clamp(-1., 1.)
+    } else {
+        0.
+    })
+}
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn quiet_short_high_frequency_tones_recover_without_noise_false_positives() {
+        let mut samples = vec![0.; 4800];
+        for _ in 0..3 {
+            for i in 0..1440 {
+                samples.push(0.006 * (std::f32::consts::TAU * 16000. * i as f32 / 48000.).sin());
+            }
+            samples.extend(vec![0.; 4800]);
+        }
+        let old = Settings {
+            minimum_rms: 0.015,
+            noise_multiplier: 3.5,
+            tonal_fraction: 0.6,
+            minimum_beep_ms: 60.,
+            maximum_hz: 8000.,
+            ..Settings::default()
+        };
+        assert!(analyze(&samples, 48000, old).unwrap().beeps.is_empty());
+        let report = optimize(&samples, 48000).unwrap();
+        assert_eq!(report.analysis.beeps.len(), 3);
+        assert!(report
+            .analysis
+            .beeps
+            .iter()
+            .all(|b| b.snr_db > 6. && b.confidence > 0.3));
+        assert_eq!(report.analysis.sample_count, samples.len() as u64);
+        assert!(!report.analysis.spectrogram.is_empty());
+        assert!(optimize(&fixture("noise", 48000), 48000)
+            .unwrap()
+            .analysis
+            .beeps
+            .is_empty());
+    }
+    #[test]
+    fn raw_levels_channel_conversion_and_playback_are_testable_without_devices() {
+        let mono = mono_input(&[0.5, -0.5, -0.5, 0.5], 2);
+        assert_eq!(mono.len(), 2);
+        assert!(mono.iter().all(|v| v.abs() == 0.5));
+        let a = analyze(&[1.; 2048], 48000, Settings::default()).unwrap();
+        assert_eq!(a.sample_count, 2048);
+        assert_eq!(a.peak, 1.);
+        assert_eq!(a.clipped_samples, 2048);
+        assert!(a.beeps.is_empty());
+        assert_eq!(playback_sample(&[0., 1.], 24000, 48000, 1), Some(0.5));
+        assert_eq!(playback_sample(&[0., 1.], 24000, 48000, 4), None);
+        let report = optimize(&[0.; 48000], 48000).unwrap();
+        assert!(report.finding.contains("silence"));
+    }
+}
+
+/// Content identifier for an observed pattern, independent of recording start silence.
+/// This describes acoustic features only and never assigns ESC semantics.
+pub fn fingerprint(analysis: &Analysis) -> Option<String> {
+    if analysis.beeps.is_empty() {
+        return None;
+    }
+    let mut hash = 0xcbf29ce484222325_u64;
+    for (index, beep) in analysis.beeps.iter().enumerate() {
+        for value in [
+            (beep.frequency_hz / 100.).round() as u64,
+            (beep.duration_ms / 25.).round() as u64,
+            if index == 0 {
+                0
+            } else {
+                (beep.silence_before_ms / 25.).round() as u64
+            },
+        ] {
+            for byte in value.to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    Some(format!("acoustic-{hash:016x}"))
 }

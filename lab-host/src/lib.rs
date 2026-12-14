@@ -9,3 +9,7 @@ pub mod workflow;
 pub mod acoustics;
 
 pub use esc_diagnostics as diagnostics;
+
+pub mod coordinator;
+
+pub mod transmitter;

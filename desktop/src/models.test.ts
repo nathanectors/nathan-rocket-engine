@@ -18,4 +18,17 @@ describe('engineering displays', () => {
     expect(logs).toHaveLength(2);
   });
   it('exports unambiguous timestamps', () => expect(utc(0)).toBe('1970-01-01T00:00:00.000Z'));
+  it('hides routine traffic by default and keeps errors-only exact even with verbose logs', () => {
+    const logs = [
+      { category: 'heartbeat', level: 'info', message: 'OK' },
+      { category: 'telemetry', level: 'info', message: 'unchanged' },
+      { category: 'state', level: 'info', message: 'signal OFF' },
+      { category: 'response', level: 'warning', message: 'capture inconclusive' },
+      { category: 'response', level: 'error', message: 'hardware fault' },
+    ] as Log[];
+    expect(filteredLogs(logs, '', false)).toHaveLength(3);
+    expect(filteredLogs(logs, '', true)).toEqual([logs[4]]);
+    expect(filteredLogs(logs, '', true, true)).toEqual([logs[4]]);
+    expect(filteredLogs(logs, '', false, true)).toHaveLength(5);
+  });
 });

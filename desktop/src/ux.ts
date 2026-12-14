@@ -64,6 +64,8 @@ export function compatiblePorts(ports: Port[], all = false): Port[] {
 }
 export function friendlyError(value: unknown): string {
   const text = String(value);
+  if (/Serial framing error|rejected serial frames|invalid UTF-8 serial frame/i.test(text))
+    return 'Serial data was received but rejected. This may be a desktop/firmware encoding or frame-format problem, not a USB disconnect. Keep the ESC disconnected, restart the updated desktop and reconnect in Setup. Control remains disabled.';
   if (/requires ARM|operator-confirmed arming/.test(text) && !text.includes('3-second'))
     return 'Enable control first, then confirm that you physically observed the ESC arming.';
   if (/3-second dwell|requires ARM,/.test(text))

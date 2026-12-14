@@ -1,3 +1,4 @@
+pub mod pwm_test;
 use serde::{Deserialize, Serialize};
 pub mod command;
 pub mod config;

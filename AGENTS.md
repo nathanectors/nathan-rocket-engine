@@ -1,54 +1,38 @@
-# Nathan Rocket Engine Laboratory conventions
+# Nathan Motor Controller development conventions
 
-## Architecture
+## Product and architecture
 
-- Native Tauri v2 desktop in `desktop/src-tauri`; Svelte/TypeScript is presentation and typed IPC only. Keep device I/O, validation, orchestration, experiments, and persistence in Rust (`lab-host`). Do not add shell/FS permissions to the webview.
-- `esc-core` owns portable configuration, state transitions, restricted ranges, pulse conversion and watchdog rules. `esc-protocol` owns versioned NDJSON requests, acknowledgements, telemetry, capabilities and protocol-session handling. Both firmware and simulator use this implementation.
-- `firmware` retains the `esc-lab` binary and original ESP32 `xtensa-esp32-espidf` target. GPIO25, hardware LEDC, 50 Hz / 16 bits by default. No Arduino or software PWM. GPIO reassignment is explicitly unsupported in this hardware build.
-- `xtask` is the supported entry point: setup, doctor, dev, build, test, firmware-build, flash, clean. Select native macOS Rust explicitly and ESP Xtensa only for firmware. Never configure an ESP target globally.
-- No Wi-Fi, remote dashboards or loaded-motor work in this phase. Preserve the legacy serial commands alongside the JSON protocol.
+- Exactly two primary screens: Setup and Controller. Configure, research milestones and verification questionnaires are not navigation prerequisites. Advanced setup contains editable configuration and separate calibration. Advanced diagnostics contains useful optional loopback tools, timing and logs.
+- Native Tauri v2 (`desktop/src-tauri`) with Svelte/TypeScript presentation and typed IPC. Device I/O, validation, orchestration and persistence belong in Rust (`lab-host`). Never add filesystem/shell capabilities to the webview.
+- `lab-host::transmitter` owns manual RC control, percentage conversion, conservative profile persistence and protocol compatibility. Existing research modules remain optional; never make their evidence gates mandatory for normal transmitter control.
+- `esc-core` owns configuration validation, pulse conversion, explicit arming, restricted ranges, watchdog and STOP. `esc-protocol` owns versioned bounded NDJSON shared by simulator and firmware. No Arduino or software PWM.
+- Firmware remains original Xtensa ESP32 (`xtensa-esp32-espidf`), GPIO25 hardware LEDC, 50 Hz / 16 bits by default. GPIO25 is the only supported output; show unsupported changes honestly. Optional physical capture uses GPIO32 and never establishes ESC arming or rotation.
+- Preserve saved profiles, one-command `cargo xtask dev`, one-click firmware installation, shared dependencies and lockfiles. No Wi-Fi, loaded motors or sophisticated simulated ESC models.
 
-## Dependencies and tooling
+## Manual control and safety
 
-- Root Cargo.toml is the single source for dependency versions, metadata and lint policy. Inherit using `.workspace = true`.
-- Stable crates use major requirements, pre-1.0 crates use major.minor. Patch pinning needs a documented compatibility reason. Cargo.lock and desktop/package-lock.json belong in version control.
-- Supported commands use `--locked` / `npm ci`; never run `cargo update` at startup. Test the installed crate APIs against source and official documentation before altering HAL, Tauri or serial calls.
-- ESP-IDF SDK is intentionally fixed to v5.3.3 independently of Cargo version policy. `.cargo/config.toml` contains target-specific linker, time64, build-std and ESP-IDF metadata settings. Keep native host builds independent of Xtensa.
-- Derive the ESP libclang path from the installed toolchain, never source arbitrary shell exports or require manual environment switching. Build/flash subprocesses use typed argument vectors, cancellation, bounded logs and timeouts.
-- Setup may install local frontend dependencies. Global tool installation requires the explicit setup flag plus its explanatory confirmation. Never use sudo.
+- A compatible connected controller may immediately open Control, with output disabled. Connection, a command acknowledgement and elapsed dwell are never physical ESC arming evidence.
+- Enable requires explicit operator authorization and a secured unloaded motor, no propeller/driven load, and accessible physical battery disconnect. It selects the acknowledged profile and begins its arming pulse. A separate explicit observed-arming confirmation is required before throttle; the firmware independently enforces dwell.
+- Unidirectional percentages use 0% = 1000 µs stop and 1–100% = 1216–1252 µs, rounded to whole microseconds. Bidirectional percentages remain neutral → configured maximum. These are commands, never RPM, speed or measured power. Simulation exercises 0–100%. Physical requests outside firmware operating limits are rejected clearly, never clipped or mapped to a smaller range silently.
+- Distinguish zero throttle (stop/neutral pulse), signal OFF, disabled control and latched emergency STOP. STOP has priority over queues, experiments, persistence and audio. Recovery is an explicit action and leaves Disarmed / signal OFF without restoring throttle. Do not clear a latch on navigation, reconnect, enable or slider use.
+- Never auto-arm, start, calibrate or actuate real hardware during development. Tests must not open real serial, microphones, reset or flash attached devices. `NATHAN_DEV_SIMULATION=1 cargo xtask dev` uses a temporary simulator-only data store and blocks physical connection/installation. Normal application startup may safely reconnect only the remembered controller, as requested by the product.
+- Configuration changes require Disarmed and signal OFF. Defaults are experimental hypotheses, not verified WANGCL specifications. Extended ranges and calibration require explicit independent authorization. Never automatically restore extended ranges, live commands, approvals, armed state or experiments.
+- Saved settings are append-only revisions bound to stable controller identity and compatible protocol. A saved configuration is not a working/verified ESC profile. Preserve old files and evidence without promoting them to physical truth.
+- Software STOP is not certified protection; independent emergency stopping means disconnecting the ESC battery. ESP32 is USB powered. Common ground is required; insulate ESC BEC +5 V and never feed it into ESP32 GPIO/3V3.
 
-## Safety
+## Optional audio, calibration and diagnostics
 
-- Development tools/tests must never open a real serial port, reset/flash a board, or run physical motor experiments without explicit operator authorization. The production app may reconnect only the previously selected available ESP32 on launch, as requested by the returning-user workflow; this authorizes safe handshake/configuration restoration only. Enumeration, simulation, compiling and tests are allowed. Test missing-port failure paths using guaranteed nonexistent paths only.
-- Boot/reset/flash/reconnect cannot start throttle or rearm. JSON sessions require a compatible handshake; mismatch disables output. Preserve fault/emergency latches. Require explicit profile selection, ARM, configured dwell and operator confirmation of observed physical arming.
-- Firmware independently enforces restricted ranges, numeric bounds, configuration lockouts and heartbeat timeout. Time elapsed is never physical arming evidence. Defaults are hypotheses, not WANGCL specifications.
-- STOP has priority over queued work and persistence. Cancel ramps, calibration and pending experiments; never execute later steps after a STOP step. Keep RX/TX, framing depth, queues and safety-loop work bounded. Avoid blocking SDK UART logs in the control loop.
-- Configure only while Disarmed with signal off. Extended ranges and calibration require separate explicit confirmation. Never restore active output or extended ranges from storage automatically. A compatible validated profile may restore conservative settings only while disarmed with signal off.
-- Profiles/results are append-only revisions. Preserve verified and unverified observations separately. All simulation data is visibly labeled; telemetry is commanded, not physically measured.
-- Software STOP is not certified safety protection. An accessible physical ESC battery disconnect is the independent means of removing motor power. BEC +5 V stays insulated; ESP32 remains USB-powered with common ground.
+- Microphone is an optional observer in Control. Start only on explicit Start listening, stop on hide/leave/exit, bound captures to 60 seconds, and mark dropped/overrun input incomplete. Microphone errors must not block manual control or trigger motor commands.
+- Show concise Silence / Beeping / Irregular vibration / Possible continuous rotation / Unknown sound. Record observations with controller events. Sound never confirms arming, clears faults, qualifies a profile or automatically changes throttle. No automatic acoustic throttle search.
+- Calibration is separate from power-on, arming, programming mode and normal throttle. Do not assume a universal maximum-to-minimum sequence. Physical calibration is unavailable unless applicable manufacturer instructions are verified; generic/third-party listings alone do not qualify it. Simulation practice is clearly labelled and separately selected.
+- The optional isolated PWM test requires explicit ESC battery/signal disconnection and GPIO25-to-GPIO32 jumper confirmation; it owns a separate bounded output lease only while testing. Keep existing heartbeat/deadline, latch gates and shared-clock measurement limitations. Never fabricate practice measurements.
+- Default logs show meaningful changes/errors, not successful heartbeat/unchanged telemetry noise. Keep bounded full protocol history under Advanced. Errors-only always filters actual error severity.
 
-## Validation
+## Tooling and validation
 
-- Run `cargo xtask test`: host Rust tests, formatting, Clippy with warnings denied, Svelte/TypeScript/accessibility checks, frontend formatting, and frontend tests. No attached hardware is required.
-- Check desktop Rust separately with `cargo clippy -p nathan-laboratory --all-targets --locked -- -D warnings` and production integration with `cargo xtask build`.
-- Run `cargo xtask firmware-build` for actual ESP32 compilation. Firmware-specific Clippy uses the same target/toolchain environment. Report compilation and simulation separately from bench validation.
-- Add meaningful tests for changed safety behavior, framing/version compatibility, cancellation, command construction and serial failures. No tests may flash or open an existing physical serial device.
-- Keep README quick-start simple. Record significant architecture decisions and unresolved physical acceptance checks under docs/.
-
-## Beginner UX
-
-- Exactly three primary steps: Setup, Configure, Run. No sidebar or parallel technical UI. Normal screens never display serialized objects or internal state-machine names; put them behind collapsed diagnostics.
-- `lab-host::workflow` owns navigation/prerequisites, persistent configuration evidence and transient control approval, and the normal Run command gate. Never persist live approval or auto-enable from a loaded profile. Simulation evidence cannot verify physical hardware.
-- Physical verification is an explicit operator attestation with references and observations, never an automatic discovery routine or a claim of instrument measurement. Controller/firmware changes invalidate applicable evidence; a restart alone does not. Track configuration dependencies per diagnostic and preserve unaffected evidence. Unknown device identity cannot qualify automatic profile restoration.
-- Configure is one compact interactive workspace. Common parameters remain visible, validation uses shared firmware policies, and Save draft is separate from qualifying Save configuration. Observations never automatically raise commands or establish physical measurements.
-- Persist profile selection, configuration, dated diagnostic records and controller/firmware binding; never persist an armed state, output, active command or pending experiment. Setup/Configure may be skipped only after a compatible handshake and applicable verification.
-- Run percentages map only into the existing reviewed forward restricted range; they are not physical speed. Existing firmware and diagnostic backend APIs stay authoritative.
-- UI automation uses the feature-gated `ux-simulator-server` on loopback. It must never grow a real-port, flash, shell or subprocess endpoint. Playwright captures screenshots under docs/screenshots; test output directories stay ignored.
-
-## Acoustic and Smart Configure diagnostics
-
-- `esc-audio` owns portable acoustic analysis/WAV/pattern comparisons; `esc-diagnostics` owns deterministic hypotheses, evidence, proposed investigations, scoped memory and simulation planning. Neither crate may own a transport or motor-command sender. Firmware must not depend on them.
-- `lab-host::acoustics` captures through the optional desktop-only CPAL feature. No microphone starts on launch, enumeration, restore or navigation. Start listening is explicit; stop on hide/leave/exit. Keep callbacks bounded and nonblocking, analysis on a worker, capture at most 60 seconds, and mark dropped input incomplete. Never open a real microphone in automated tests.
-- Audio is observational only. No automatic arming, configuration edits, throttle escalation, sweeps or profile verification from tones, silence or time. An unknown WANGCL pattern stays unknown; exact-model documentation or reliable operator verification with a reference is needed for a recorded meaning. Synthetic evidence cannot confirm physical meanings.
-- Persist local WAV/JSON metadata and diagnostic session revisions. Use host monotonic/sample offsets for correlation; describe timestamps as host-observed, not calibrated ESC latency. Preserve archived evidence across scope changes without reusing it for a different controller/firmware/configuration/battery. Future measurement observations must identify source/unit and never fabricate disconnected sensor readings.
-- Keep Smart Configure and listening inside Configure. Settings, effective startup pulse, acknowledged configuration, commanded PWM and measured acoustic features must remain distinct. Equal restricted endpoints deserve an explicit warning. Suggestions populate an editable draft only; physical Apply/Run prerequisites stay authoritative.
+- Read actual installed APIs and official documentation before changing HAL, serial or Tauri calls. Root Cargo.toml centralizes versions; inherit workspace dependencies. Preserve Cargo.lock/package-lock.json, use --locked and npm ci, and do not run cargo update at startup.
+- ESP-IDF is fixed to v5.3.3. Derive libclang from the installed ESP Rust toolchain. Use native macOS Rust for host builds and ESP only for firmware; no global ESP target or arbitrary shell export scripts.
+- `cargo xtask test` runs host Rust tests, formatting, strict Clippy, Svelte/TypeScript/accessibility checks, frontend formatting/unit tests and hardware-free browser flows.
+- Check desktop Rust with native `cargo clippy -p nathan-laboratory --all-targets --locked -- -D warnings`, production with `cargo xtask build`, and actual Xtensa with `cargo xtask firmware-build` plus target Clippy.
+- Browser automation uses the feature-gated simulator-only server on localhost. It must never acquire real-port/flash/shell endpoints. Capture the current Setup/Control screenshots under docs/screenshots. Validate control gates, rejection without clipping, STOP, safe restoration, compatibility and audio independence.
+- Use rg first. Do not spawn sub-agents unless explicitly requested. Do not add tests that simply mirror low-impact presentation changes; add meaningful safety, protocol and lifecycle coverage.

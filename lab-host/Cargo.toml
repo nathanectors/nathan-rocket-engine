@@ -24,3 +24,11 @@ ui-test = []
 name = "ux-simulator-server"
 path = "src/bin/ux-simulator-server.rs"
 required-features = ["ui-test"]
+
+[[example]]
+name = "listen_only"
+required-features = ["microphone"]
+
+[[example]]
+name = "startup_observation"
+required-features = ["microphone"]

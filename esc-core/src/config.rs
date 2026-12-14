@@ -98,3 +98,52 @@ pub fn pulse_to_duty(us: u32, hz: u32, bits: u8) -> Result<u32, &'static str> {
     }
     Ok(duty as u32)
 }
+
+pub const PWM_PIN: u8 = 25;
+pub const PWM_BITS: u8 = 16;
+pub fn pwm_geometry(config: &Config, signal: bool, pulse: u32) -> Result<(u32, u32), &'static str> {
+    config.validate()?;
+    Ok((
+        1_000_000 / config.frequency,
+        if signal {
+            pulse_to_duty(pulse, config.frequency, PWM_BITS)?
+        } else {
+            0
+        },
+    ))
+}
+#[cfg(test)]
+mod pwm_audit_tests {
+    use super::*;
+    #[test]
+    fn timer_frequency_rounding_pin_and_off_geometry() {
+        for hz in [40, 50, 60, 100, 400] {
+            let c = Config {
+                frequency: hz,
+                ..Default::default()
+            };
+            for us in [500, 1000, 1500, 2000] {
+                let (period, duty) = pwm_geometry(&c, true, us).unwrap();
+                assert_eq!(period, 1_000_000 / hz);
+                let reconstructed =
+                    duty as f64 / (1u32 << PWM_BITS) as f64 * 1_000_000. / hz as f64;
+                assert!(
+                    (reconstructed - us as f64).abs()
+                        <= 0.5 * 1_000_000. / hz as f64 / (1u32 << PWM_BITS) as f64 + 1e-6
+                );
+                assert_eq!(pwm_geometry(&c, false, us).unwrap().1, 0);
+            }
+        }
+        assert_eq!(PWM_PIN, 25);
+        assert_eq!(pulse_to_duty(1000, 50, 16).unwrap(), 3277);
+        assert!(pwm_geometry(
+            &Config {
+                output_pin: 26,
+                ..Default::default()
+            },
+            true,
+            1000
+        )
+        .is_err());
+    }
+}
