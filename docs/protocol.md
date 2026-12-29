@@ -48,7 +48,9 @@ The two-screen app calls `transmitter_control` with `enable`, `confirm_armed`, `
 Optional GY-91 observation uses capability `gy91-probe-gpio21-22-v1`, operations
 `gy91_probe` and `gy91_listen { enabled }`, and the optional `gy91` response field.
 Start requires Disarmed / signal OFF; stopping never clears STOP. It identifies
-chips and optionally reports uncalibrated MPU9250 acceleration, rotation rate and
-die temperature. No duration limit applies; explicit stop, hidden/left UI, lost
-heartbeat, unsafe control state or sensor errors end observation. Missing sensor
+chips and optionally reports uncalibrated MPU-6500/9250/9255 acceleration, rotation rate and
+die temperature. Optional `gy91.environment` contains nullable `pressure_hpa`,
+`pressure_altitude_m`, `magnetic_ut` (XYZ) and `heading_deg`. Optional chip
+failures clear affected measurements and allow motion to continue. No duration limit applies; explicit stop, hidden/left UI, lost
+heartbeat, unsafe control state or motion sensor errors end observation. Missing sensor
 fields remain compatible with older firmware. See [GY-91 wiring and observation](gy91-sensor.md).

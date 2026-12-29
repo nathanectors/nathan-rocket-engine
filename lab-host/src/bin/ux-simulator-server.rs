@@ -76,49 +76,7 @@ fn dispatch(lab: &mut Laboratory, cmd: &str, args: Value) -> Result<Value> {
             args["key"].as_str().unwrap_or_default().into(),
             args["authorized"].as_bool().unwrap_or(false),
             args["batteryDisconnected"].as_bool().unwrap_or(false),
-            String::new(),
-            false,
         )?,
-        "audio_snapshot" => {
-            return Ok(serde_json::to_value(
-                lab.acoustics.view(&lab.view()?.device)?,
-            )?)
-        }
-        "audio_devices" => return Ok(json!([])),
-        "audio_action" => {
-            let action: lab_host::acoustics::Action =
-                serde_json::from_value(args["action"].clone())?;
-            if matches!(
-                &action,
-                lab_host::acoustics::Action::StopDiagnostics
-                    | lab_host::acoustics::Action::Unexpected { .. }
-            ) {
-                let _ = lab.stop();
-            }
-            if let lab_host::acoustics::Action::ImportMeasurements { text, source } = &action {
-                if lab_host::diagnostics::measurements::csv(text, source)
-                    .map_err(anyhow::Error::msg)?
-                    .alarm
-                {
-                    let _ = lab.stop();
-                }
-            }
-            let context = lab.diagnostic_context(
-                serde_json::from_value(args["battery"].clone())?,
-                args["escModel"].as_str().unwrap_or("WANGCL 40A").into(),
-            )?;
-            let starting = matches!(&action, lab_host::acoustics::Action::SmartStart { .. });
-            if matches!(&action, lab_host::acoustics::Action::PauseAudio)
-                && lab.investigation.view(lab)?.busy
-            {
-                let _ = lab.stop();
-            }
-            lab.acoustics
-                .act(action, context, &lab.view()?.device, false)?;
-            if starting {
-                lab.investigation.begin(lab.clone())?;
-            }
-        }
         "transmitter_control" => lab.transmitter_control(
             serde_json::from_value(args["action"].clone())?,
             args["authorized"].as_bool().unwrap_or(false),

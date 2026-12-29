@@ -1,23 +1,11 @@
 import { it, expect, vi } from 'vitest';
 import { defaultConfig } from './models';
-import {
-  requestedPulse,
-  supportedPercent,
-  acousticLabel,
-  throttleQueue,
-  draftIssue,
-} from './transmitter';
+import { requestedPulse, supportedPercent, throttleQueue, draftIssue } from './transmitter';
 it('uses nominal percentage span while displaying the independent operating ceiling', () => {
   expect(requestedPulse(defaultConfig, 25)).toBe(1225);
   expect(supportedPercent(defaultConfig)).toBe(0);
   expect(requestedPulse({ ...defaultConfig, mode: 'Bidirectional' }, 0)).toBe(1500);
 });
-it('keeps continuous tones unknown rather than claiming motor rotation', () => {
-  expect(acousticLabel('sustained_tonal_activity')).toBe('Unknown sound');
-  expect(acousticLabel('possible_sustained_rotation')).toBe('Possible continuous rotation');
-  expect(acousticLabel('startup_melody')).toBe('Beeping');
-});
-
 it('coalesces slider bursts and cancels unsent commands on STOP or loss of authority', () => {
   vi.useFakeTimers();
   const sent: number[] = [];

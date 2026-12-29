@@ -29,16 +29,6 @@ export function supportedPercent(config: Config): number {
   }
   return 0;
 }
-export function acousticLabel(category?: string): string {
-  if (category === 'silence') return 'Silence';
-  if (['isolated_tonal_beep', 'repeating_beep_pattern', 'startup_melody'].includes(category || ''))
-    return 'Beeping';
-  if (['irregular_vibration', 'possible_twitching'].includes(category || ''))
-    return 'Irregular vibration';
-  if (category === 'possible_sustained_rotation') return 'Possible continuous rotation';
-  return 'Unknown sound';
-}
-
 /** Coalesce slider motion to five commands/second; STOP/disable cancels unsent values. */
 export function throttleQueue(send: (value: number) => void, allowed: () => boolean) {
   let timer: ReturnType<typeof setTimeout> | undefined;

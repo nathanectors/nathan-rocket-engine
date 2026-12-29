@@ -10,14 +10,13 @@
     draftIssue,
   } from './transmitter';
   import { compatiblePorts } from './ux';
-  import SimpleAudio from './SimpleAudio.svelte';
   import PwmSelfTest from './PwmSelfTest.svelte';
   import Gy91Sensor from './Gy91Sensor.svelte';
   import './style.css';
   let view: View | null = null,
     ports: Port[] = [],
     target = '',
-    screen: 'setup' | 'control' = 'setup';
+    screen: 'setup' | 'control' | 'rocket' = 'setup';
   let settings = { ...defaultConfig },
     loaded = false,
     connection = 0,
@@ -357,14 +356,14 @@
     settings = { ...defaultConfig };
     notice = 'Defaults restored to the draft. Apply settings to send them to the controller.';
   }
-  function changeScreen(next: 'setup' | 'control') {
-    if (next === 'setup' && connected && telemetry?.signal && !latched) {
+  function changeScreen(next: 'setup' | 'control' | 'rocket') {
+    if (next !== 'control' && connected && telemetry?.signal && !latched) {
       ask(
-        'Open Setup with motor disabled',
-        'Motor control will be disabled before editing settings.',
+        `Open ${next === 'rocket' ? 'Rocket' : 'Setup'} with motor disabled`,
+        'Motor control will be disabled before leaving Controller.',
         async () => {
           await control({ type: 'disable' });
-          screen = 'setup';
+          if (!view?.device.telemetry?.signal) screen = next;
         },
         false,
       );
@@ -421,6 +420,9 @@
         class:current={screen === 'control'}
         disabled={!ready}
         onclick={() => changeScreen('control')}>Controller</button
+      >
+      <button class:current={screen === 'rocket'} onclick={() => changeScreen('rocket')}
+        >Rocket</button
       >
     </nav>
     <div class="header-tools">
@@ -684,6 +686,14 @@
           <pre>{view?.job.logs.join('\n') || 'No installation in this session.'}</pre>
         </details>
       </details>
+    {:else if screen === 'rocket'}
+      <div class="card">
+        <h1 style="font-size:1.5rem;margin:0">
+          Rocket <span class="eyebrow">GY-91 · BENCH VISUALIZATION</span>
+        </h1>
+        {#if !ready}<p>Connect a compatible ESP32 in Setup to start readings.</p>{/if}
+        <Gy91Sensor rocket device={view?.device} onRefresh={refresh} />
+      </div>
     {:else}
       <div class="page-heading control-heading">
         <div>
@@ -849,7 +859,6 @@
           </div>
         </aside>
       </div>
-      <SimpleAudio {simulated} />
     {/if}
     <details class="advanced diagnostics card">
       <summary>Advanced diagnostics <span>Timing, local logs & export</span></summary>
@@ -861,7 +870,7 @@
       </p>
       <p class="hint">
         {view?.device.health?.heartbeats_ok || 0} heartbeats acknowledged · {view?.device.health
-          ?.rejected_frames || 0} rejected serial frames. No automatic throttle from audio.
+          ?.rejected_frames || 0} rejected serial frames.
       </p>
       <div class="log-tools">
         <label class="check"><input type="checkbox" bind:checked={errorsOnly} />Errors only</label
@@ -878,10 +887,10 @@
             >
           </div>{:else}<p>No matching events.</p>{/each}
       </div>
-      <details>
-        <summary>GY-91 sensor · live motion</summary>
-        <Gy91Sensor device={view?.device} onRefresh={refresh} />
-      </details>
+      {#if screen !== 'rocket'}<details>
+          <summary>GY-91 sensor · live motion</summary>
+          <Gy91Sensor device={view?.device} onRefresh={refresh} />
+        </details>{/if}
       <details>
         <summary>Isolated PWM loopback · ESC must be disconnected</summary><PwmSelfTest
           device={view?.device}

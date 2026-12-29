@@ -586,49 +586,6 @@ small {
   font-size: 11px;
   max-width: 260px;
 }
-.audio-card {
-  margin-top: 24px;
-  padding: 24px 30px;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--panel);
-}
-.audio-card .section-top {
-  margin-bottom: 14px;
-}
-.audio-row {
-  display: flex;
-  justify-content: space-between;
-  gap: 20px;
-  align-items: center;
-}
-.audio-row p {
-  font-size: 11px;
-}
-.sound-label {
-  font-size: 19px;
-  font-weight: 500;
-}
-.audio-row meter {
-  width: 120px;
-  accent-color: var(--accent);
-}
-.audio-card button {
-  font-size: 12px;
-  padding: 9px 14px;
-}
-.audio-card details {
-  font-size: 11px;
-  color: var(--muted);
-  margin-top: 18px;
-}
-.audio-card details label {
-  margin-top: 12px;
-  max-width: 400px;
-}
-.audio-card .hint {
-  margin-bottom: 0;
-}
 .diagnostics > p {
   font-size: 12px;
 }
@@ -939,9 +896,6 @@ dialog .button-row {
   }
   .stop-button {
     min-width: 130px;
-  }
-  .audio-row meter {
-    width: 80px;
   }
   footer {
     padding: 16px 20px;

@@ -110,7 +110,6 @@ pub struct Acoustics {
     stop: Arc<AtomicBool>,
     active: Arc<Mutex<Option<Session>>>,
     cancel_analysis: Arc<AtomicBool>,
-    playback_stop: Arc<AtomicBool>,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -140,19 +139,11 @@ pub enum Action {
         automatic: bool,
         settings: Settings,
     },
-    Play {
-        id: String,
-    },
-    StopPlayback,
     PauseAudio,
     Unexpected {
         notes: String,
     },
     StopDiagnostics,
-    Start {
-        device: String,
-        settings: Settings,
-    },
     Stop,
     Clear,
     Synthetic {
@@ -203,11 +194,6 @@ pub enum Action {
     SmartSimulation {
         scenario: esc_diagnostics::Scenario,
     },
-}
-#[derive(Debug, Clone, Serialize)]
-pub struct Microphone {
-    pub id: String,
-    pub name: String,
 }
 fn load<T: serde::de::DeserializeOwned>(root: &std::path::Path) -> Result<Vec<T>> {
     let mut paths = fs::read_dir(root)?
@@ -263,13 +249,11 @@ impl Acoustics {
             stop: Arc::new(AtomicBool::new(true)),
             active: Default::default(),
             cancel_analysis: Arc::new(AtomicBool::new(false)),
-            playback_stop: Arc::new(AtomicBool::new(true)),
         })
     }
     pub fn stop_all(&self) {
         self.stop();
         self.cancel_analysis.store(true, Ordering::Relaxed);
-        self.playback_stop.store(true, Ordering::Relaxed);
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -664,7 +648,6 @@ impl Acoustics {
         action: Action,
         context: DiagnosticContext,
         snapshot: &Snapshot,
-        allow_microphone: bool,
     ) -> Result<()> {
         match action {
             Action::AcousticLabel { id, category } => {
@@ -793,13 +776,6 @@ impl Acoustics {
                 automatic,
                 settings,
             } => self.reanalyze(id, automatic, settings)?,
-            Action::Play { id } => {
-                if !allow_microphone {
-                    bail!("Playback devices are disabled in automated UI tests");
-                }
-                self.play(id)?;
-            }
-            Action::StopPlayback => self.playback_stop.store(true, Ordering::Relaxed),
             Action::StopDiagnostics => {
                 if let Some(session) = self.active.lock().unwrap().as_mut() {
                     session.running = false;
@@ -808,7 +784,6 @@ impl Acoustics {
                 }
                 self.stop();
                 self.cancel_analysis.store(true, Ordering::Relaxed);
-                self.playback_stop.store(true, Ordering::Relaxed);
             }
             Action::Stop => self.stop(),
             Action::Clear => {
@@ -820,13 +795,6 @@ impl Acoustics {
                 i.samples.clear();
                 i.comparison = None;
                 i.error = None;
-            }
-            Action::Start { device, settings } => {
-                settings.validate().map_err(anyhow::Error::msg)?;
-                if !allow_microphone {
-                    bail!("Microphone access is disabled in simulator UI tests; choose synthetic audio.");
-                }
-                self.start(device, settings, context)?;
             }
             Action::Synthetic { fixture, settings } => {
                 if ![
@@ -1564,371 +1532,6 @@ impl Acoustics {
         Ok(dest)
     }
 }
-#[cfg(not(feature = "microphone"))]
-impl Acoustics {
-    pub fn microphones() -> Result<Vec<Microphone>> {
-        Ok(vec![])
-    }
-    fn play(&self, _: String) -> Result<()> {
-        bail!("Playback is available in the native desktop build")
-    }
-    fn start(&self, _: String, _: Settings, _: DiagnosticContext) -> Result<()> {
-        bail!("Microphone capture is available in the native desktop build")
-    }
-}
-#[cfg(feature = "microphone")]
-mod capture {
-    use super::*;
-    use cpal::{
-        traits::{DeviceTrait, HostTrait, StreamTrait},
-        SampleFormat,
-    };
-    use std::{sync::mpsc, thread, time::Duration};
-    fn stream<T>(
-        device: &cpal::Device,
-        config: cpal::StreamConfig,
-        tx: mpsc::SyncSender<Vec<f32>>,
-        dropped: Arc<AtomicBool>,
-        errors: mpsc::SyncSender<cpal::Error>,
-    ) -> Result<cpal::Stream>
-    where
-        T: cpal::SizedSample,
-        f32: cpal::FromSample<T>,
-    {
-        let channels = config.channels as usize;
-        let fail = dropped.clone();
-        Ok(device.build_input_stream::<T, _, _>(
-            config,
-            move |data, _| {
-                if data.len() > 32768 {
-                    dropped.store(true, Ordering::Relaxed);
-                    return;
-                }
-                let converted = data
-                    .iter()
-                    .map(|v| v.to_sample::<f32>())
-                    .collect::<Vec<_>>();
-                let mono = esc_audio::mono_input(&converted, channels);
-                if tx.try_send(mono).is_err() {
-                    dropped.store(true, Ordering::Relaxed);
-                }
-            },
-            move |error| {
-                let _ = errors.try_send(error);
-                fail.store(true, Ordering::Relaxed);
-            },
-            Some(Duration::from_secs(3)),
-        )?)
-    }
-    fn output<T>(
-        device: &cpal::Device,
-        config: cpal::StreamConfig,
-        samples: Arc<Vec<f32>>,
-        rate: u32,
-        done: Arc<AtomicBool>,
-    ) -> Result<cpal::Stream>
-    where
-        T: cpal::SizedSample + cpal::FromSample<f32>,
-    {
-        let output_rate = config.sample_rate;
-        let channels = config.channels as usize;
-        let mut frame = 0;
-        let failed = done.clone();
-        Ok(device.build_output_stream::<T, _, _>(
-            config,
-            move |data, _| {
-                for output in data.chunks_exact_mut(channels) {
-                    let value = esc_audio::playback_sample(&samples, rate, output_rate, frame);
-                    if value.is_none() {
-                        done.store(true, Ordering::Relaxed);
-                    }
-                    for channel in output {
-                        *channel = cpal::Sample::to_sample::<T>(value.unwrap_or(0.));
-                    }
-                    frame += 1;
-                }
-            },
-            move |_| failed.store(true, Ordering::Relaxed),
-            Some(Duration::from_secs(3)),
-        )?)
-    }
-    impl Acoustics {
-        pub(super) fn play(&self, id: String) -> Result<()> {
-            let (samples, r) = self.audio_data(&id)?;
-            {
-                let mut i = self.inner.lock().unwrap();
-                if i.playing || i.listening || i.starting {
-                    bail!("Stop playback before starting another recording");
-                }
-                i.playing = true;
-            }
-            self.playback_stop.store(false, Ordering::Relaxed);
-            let this = self.clone();
-            thread::spawn(move || {
-                let result = (|| -> Result<()> {
-                    let host = cpal::default_host();
-                    let device = host
-                        .default_output_device()
-                        .context("No playback output device")?;
-                    let supported = device.default_output_config()?;
-                    let format = supported.sample_format();
-                    let config: cpal::StreamConfig = supported.into();
-                    if config.channels == 0 {
-                        bail!("Output has no audio channels");
-                    }
-                    let data = Arc::new(samples);
-                    let done = Arc::new(AtomicBool::new(false));
-                    let stream = match format {
-                        SampleFormat::F32 => output::<f32>(
-                            &device,
-                            config,
-                            data,
-                            r.analysis.sample_rate,
-                            done.clone(),
-                        )?,
-                        SampleFormat::I16 => output::<i16>(
-                            &device,
-                            config,
-                            data,
-                            r.analysis.sample_rate,
-                            done.clone(),
-                        )?,
-                        SampleFormat::U16 => output::<u16>(
-                            &device,
-                            config,
-                            data,
-                            r.analysis.sample_rate,
-                            done.clone(),
-                        )?,
-                        SampleFormat::F64 => output::<f64>(
-                            &device,
-                            config,
-                            data,
-                            r.analysis.sample_rate,
-                            done.clone(),
-                        )?,
-                        SampleFormat::I32 => output::<i32>(
-                            &device,
-                            config,
-                            data,
-                            r.analysis.sample_rate,
-                            done.clone(),
-                        )?,
-                        _ => bail!("Unsupported playback format {format}"),
-                    };
-                    if !this.playback_stop.load(Ordering::Relaxed) {
-                        stream.play()?;
-                    }
-                    let begin = std::time::Instant::now();
-                    while !done.load(Ordering::Relaxed)
-                        && !this.playback_stop.load(Ordering::Relaxed)
-                        && begin.elapsed() < Duration::from_secs(62)
-                    {
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                    drop(stream);
-                    Ok(())
-                })();
-                let mut i = this.inner.lock().unwrap();
-                i.playing = false;
-                if let Err(e) = result {
-                    i.error = Some(format!("Playback unavailable: {e}"));
-                }
-            });
-            Ok(())
-        }
-        pub fn microphones() -> Result<Vec<Microphone>> {
-            let host = cpal::default_host();
-            Ok(host
-                .input_devices()?
-                .map(|d| Microphone {
-                    id: d.id().map(|id| id.to_string()).unwrap_or_default(),
-                    name: d.to_string(),
-                })
-                .filter(|d| !d.id.is_empty())
-                .collect())
-        }
-        pub(super) fn start(
-            &self,
-            device_id: String,
-            settings: Settings,
-            context: DiagnosticContext,
-        ) -> Result<()> {
-            {
-                let mut i = self.inner.lock().unwrap();
-                if i.listening || i.starting || i.analyzing || i.finalizing || i.playing {
-                    bail!("Already listening");
-                }
-                i.starting = true;
-                i.error = None;
-                i.current = None;
-                i.samples.clear();
-            }
-            self.stop.store(false, Ordering::Relaxed);
-            let this = self.clone();
-            let diagnostic_capture = self
-                .active
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|s| s.running);
-            thread::spawn(move || {
-                let result = (|| -> Result<()> {
-                    let host = cpal::default_host();
-                    let device = if device_id.is_empty() {
-                        host.default_input_device()
-                    } else {
-                        let id = device_id.parse().context("Unknown microphone identifier")?;
-                        host.device_by_id(&id)
-                    }
-                    .context("No microphone is available")?;
-                    let supported = device.default_input_config()?;
-                    let rate = supported.sample_rate();
-                    let format = supported.sample_format();
-                    let buffer_size = *supported.buffer_size();
-                    let mut config: cpal::StreamConfig = supported.into();
-                    if config.channels == 0 || config.channels > 32 {
-                        bail!("Microphone reports no input channels");
-                    }
-                    // Audio observation does not require low-latency callbacks. Request a
-                    // bounded 1024-frame buffer when supported rather than inheriting a
-                    // tiny system buffer that can overrun while the desktop is busy.
-                    if let cpal::SupportedBufferSize::Range { min, max } = buffer_size {
-                        let frames = 1024_u32.clamp(min, max);
-                        if frames.saturating_mul(u32::from(config.channels)) > 32768 {
-                            bail!("Microphone minimum buffer exceeds the bounded capture block");
-                        }
-                        config.buffer_size = cpal::BufferSize::Fixed(frames);
-                    }
-                    if this.stop.load(Ordering::Relaxed) {
-                        return Ok(());
-                    }
-                    let input_channels = config.channels;
-                    let (tx, rx) = mpsc::sync_channel(8);
-                    let (errors, stream_errors) = mpsc::sync_channel(2);
-                    let dropped = Arc::new(AtomicBool::new(false));
-                    let stream = match format {
-                        SampleFormat::F32 => {
-                            stream::<f32>(&device, config, tx, dropped.clone(), errors)?
-                        }
-                        SampleFormat::F64 => {
-                            stream::<f64>(&device, config, tx, dropped.clone(), errors)?
-                        }
-                        SampleFormat::I16 => {
-                            stream::<i16>(&device, config, tx, dropped.clone(), errors)?
-                        }
-                        SampleFormat::I32 => {
-                            stream::<i32>(&device, config, tx, dropped.clone(), errors)?
-                        }
-                        SampleFormat::U16 => {
-                            stream::<u16>(&device, config, tx, dropped.clone(), errors)?
-                        }
-                        _ => bail!("Unsupported microphone sample format: {format}"),
-                    };
-                    let mut analyzer =
-                        Analyzer::new(rate, settings.clone()).map_err(anyhow::Error::msg)?;
-                    if this.stop.load(Ordering::Relaxed) {
-                        return Ok(());
-                    }
-                    stream.play()?;
-                    {
-                        let mut i = this.inner.lock().unwrap();
-                        i.current = Some(Self::recording(
-                            context,
-                            device.to_string(),
-                            settings,
-                            false,
-                        ));
-                        if let Some(r) = i.current.as_mut() {
-                            r.diagnostic_capture = diagnostic_capture;
-                            r.analysis.sample_rate = rate;
-                            r.input_channels = input_channels;
-                            r.input_format = format.to_string();
-                        }
-                        i.listening = true;
-                        i.starting = false;
-                    }
-                    let mut samples_count = 0;
-                    let capture_started = std::time::Instant::now();
-                    let mut published = std::time::Instant::now();
-                    while !this.stop.load(Ordering::Relaxed)
-                        && samples_count < (rate as usize * 60)
-                        && capture_started.elapsed() < Duration::from_secs(60)
-                    {
-                        if let Ok(error) = stream_errors.try_recv() {
-                            bail!("Audio input device reported: {error}");
-                        }
-                        if dropped.load(Ordering::Relaxed) {
-                            bail!("Audio input was interrupted or overloaded; stop and retry. Recording timing is incomplete.");
-                        }
-                        match rx.recv_timeout(Duration::from_millis(40)) {
-                            Ok(samples) => {
-                                let samples = &samples
-                                    [..samples.len().min(rate as usize * 60 - samples_count)];
-                                samples_count += samples.len();
-                                analyzer.push(samples);
-                                let mut i = this.inner.lock().unwrap();
-                                i.samples.extend_from_slice(samples);
-                                if published.elapsed() >= Duration::from_millis(100) {
-                                    if let Some(r) = i.current.as_mut() {
-                                        r.analysis = analyzer.analysis();
-                                    }
-                                    published = std::time::Instant::now();
-                                }
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => (),
-                            Err(_) => break,
-                        }
-                    }
-                    drop(stream);
-                    analyzer.finish();
-                    let mut i = this.inner.lock().unwrap();
-                    if let Some(r) = i.current.as_mut() {
-                        r.analysis = analyzer.analysis();
-                    }
-                    Ok(())
-                })();
-                let mut i = this.inner.lock().unwrap();
-                i.listening = false;
-                i.starting = false;
-                if let Err(e) = result {
-                    let message=format!("Microphone capture failed: {e}. Check the selected input device and macOS microphone permission before retrying.");
-                    i.error = Some(message);
-                    if let Some(r) = i.current.as_mut() {
-                        r.dropped_audio = true;
-                    }
-                }
-                let save = i
-                    .current
-                    .as_ref()
-                    .filter(|r| r.diagnostic_capture)
-                    .cloned()
-                    .map(|r| (r, i.samples.clone()));
-                i.finalizing = save.is_some();
-                drop(i);
-                if let Some((r, samples)) = save {
-                    let saved = (|| -> Result<()> {
-                        let bytes = esc_audio::wav(&samples, r.analysis.sample_rate)
-                            .map_err(anyhow::Error::msg)?;
-                        fs::write(this.root.join("audio").join(format!("{}.wav", r.id)), bytes)?;
-                        write_new(this.root.join("audio").join(format!("{}.json", r.id)), &r)?;
-                        this.add_recording_to_session(&r)?;
-                        Ok(())
-                    })();
-                    if let Err(e) = saved {
-                        this.inner.lock().unwrap().error =
-                            Some(format!("Could not preserve diagnostic recording: {e}"));
-                    } else if !this.cancel_analysis.load(Ordering::Relaxed) {
-                        let _ = this.reanalyze(r.id, true, Settings::default());
-                    }
-                }
-                this.inner.lock().unwrap().finalizing = false;
-            });
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1977,22 +1580,7 @@ mod tests {
     #[test]
     fn recordings_comparison_export_delete_and_path_validation() {
         let (audio, context, snapshot) = setup();
-        let act = |action| {
-            audio
-                .act(action, context.clone(), &snapshot, false)
-                .unwrap()
-        };
-        assert!(audio
-            .act(
-                Action::Start {
-                    device: String::new(),
-                    settings: Settings::default()
-                },
-                context.clone(),
-                &snapshot,
-                false
-            )
-            .is_err());
+        let act = |action| audio.act(action, context.clone(), &snapshot).unwrap();
         for fixture in ["three", "three-long"] {
             act(Action::Synthetic {
                 fixture: fixture.into(),
@@ -2063,8 +1651,7 @@ mod tests {
                     verification: "verified".into()
                 },
                 context.clone(),
-                &snapshot,
-                false
+                &snapshot
             )
             .is_err());
         assert!(audio
@@ -2073,8 +1660,7 @@ mod tests {
                     id: "../unsafe".into()
                 },
                 context.clone(),
-                &snapshot,
-                false
+                &snapshot
             )
             .is_err());
         act(Action::Delete {
@@ -2094,7 +1680,6 @@ mod tests {
                 },
                 context,
                 &snapshot,
-                false,
             )
             .unwrap();
         let time = monotonic_ms();
@@ -2126,7 +1711,6 @@ mod tests {
                 },
                 context.clone(),
                 &snapshot,
-                false,
             )
             .unwrap();
         let current = audio.view(&snapshot).unwrap().active_session.unwrap();
@@ -2141,7 +1725,6 @@ mod tests {
                 },
                 context.clone(),
                 &snapshot,
-                false,
             )
             .unwrap();
         let restored = Acoustics::new(audio.root.clone()).unwrap();
@@ -2152,7 +1735,6 @@ mod tests {
                 },
                 context.clone(),
                 &snapshot,
-                false,
             )
             .unwrap();
         assert!(!restored
@@ -2174,7 +1756,6 @@ mod tests {
                 Action::SmartResume { id: current.id },
                 physical.clone(),
                 &snapshot,
-                false,
             )
             .unwrap();
         let changed = restored.view(&snapshot).unwrap().active_session.unwrap();
@@ -2187,8 +1768,7 @@ mod tests {
                     scenario: esc_diagnostics::Scenario::MissingPhase
                 },
                 physical,
-                &snapshot,
-                false
+                &snapshot
             )
             .is_err());
         fs::remove_dir_all(&audio.root).unwrap();
@@ -2196,7 +1776,7 @@ mod tests {
     #[test]
     fn independent_import_timeline_and_fingerprint_survive_restart_without_devices() {
         let (audio, context, snapshot) = setup();
-        let act = |action| audio.act(action, context.clone(), &snapshot, false);
+        let act = |action| audio.act(action, context.clone(), &snapshot);
         act(Action::SmartStart {
             behaviour: "nothing".into(),
             notes: String::new(),
@@ -2247,7 +1827,6 @@ mod tests {
             restored.view(&snapshot).unwrap().fingerprints[0].id,
             first[0].id
         );
-        assert!(act(Action::Play { id: String::new() }).is_err());
         assert!(act(Action::ImportMeasurements {
             text: "invalid".into(),
             source: "capture.csv".into()
@@ -2275,7 +1854,6 @@ mod tests {
                 },
                 context.clone(),
                 &snapshot,
-                false,
             )
             .unwrap();
         audio
@@ -2286,7 +1864,6 @@ mod tests {
                 },
                 context,
                 &snapshot,
-                false,
             )
             .unwrap();
         let view = audio.view(&snapshot).unwrap();

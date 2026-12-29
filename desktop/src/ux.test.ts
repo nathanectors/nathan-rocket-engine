@@ -1,4 +1,3 @@
-import { audioGuidance, type Analysis } from './acoustics';
 import { describe, it, expect } from 'vitest';
 import {
   compatiblePorts,
@@ -62,15 +61,4 @@ describe('beginner workflow presentation', () => {
       'stopped responding',
     );
   });
-});
-
-it('distinguishes rotation candidates from continuous stationary tones even when tones were segmented', () => {
-  const analysis = {
-    beeps: [{ duration_ms: 3000 }],
-    behaviour: { category: 'possible_sustained_rotation' },
-  } as Analysis;
-  expect(audioGuidance(analysis)).toContain('sustained rotation');
-  expect(audioGuidance(analysis)).toContain('never raises throttle');
-  analysis.behaviour!.category = 'sustained_tonal_activity';
-  expect(audioGuidance(analysis)).toContain('rotation remains unconfirmed');
 });

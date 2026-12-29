@@ -1,4 +1,6 @@
-# Local acoustic diagnostics and Smart Configure
+# Archived acoustic diagnostics and Smart Configure
+
+Historical notes only. Native microphone capture, playback and the listening panel were removed. Saved files remain intact.
 
 Start as before with `cargo xtask dev`. Configure retains ordinary editable controller settings, with the latest ESP32-reported values beside them. These values define startup and safety bounds; **they are not throttle commands**. Stop/minimum is the unidirectional idle hypothesis; neutral is the bidirectional idle hypothesis; the effective arming pulse is the explicit override or mode-specific stop. Applying configuration remains disarmed with signal off. Equal restricted endpoints produce a warning, not a request to run at that pulse. Restore Defaults changes the draft only; review and explicitly Apply afterwards. WANGCL defaults remain experimental, not manufacturer specifications.
 

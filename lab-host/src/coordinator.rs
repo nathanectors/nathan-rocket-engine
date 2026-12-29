@@ -139,7 +139,6 @@ impl Coordinator {
                         },
                         context.clone(),
                         &device,
-                        false,
                     )?;
                     this.wait_analysis(&lab, Duration::from_secs(90))?;
                 }
@@ -192,11 +191,9 @@ impl Coordinator {
         key: String,
         authorized: bool,
         battery_disconnected: bool,
-        microphone: String,
-        allow_audio: bool,
     ) -> Result<()> {
         if !authorized {
-            bail!("Explicit approval of signal output and microphone capture is required");
+            bail!("Explicit approval of simulated signal output is required");
         }
         let view = self.view(&lab)?;
         if view.busy {
@@ -223,8 +220,8 @@ impl Coordinator {
             .active_session
             .context("Start investigation first")?
             .context;
-        if !context.simulated && !allow_audio {
-            bail!("Physical execution is unavailable in the automated test adapter");
+        if !context.simulated || !lab.view()?.device.simulated {
+            bail!("Coordinated investigations require simulation");
         }
         {
             let mut s = self.state.lock().unwrap();
@@ -255,14 +252,7 @@ impl Coordinator {
                 simulated: context.simulated,
                 session: None,
             };
-            let result = this.execute(
-                &lab,
-                &candidate,
-                context,
-                microphone,
-                allow_audio,
-                &mut record,
-            );
+            let result = this.execute(&lab, &candidate, context, &mut record);
             // Priority stop is unconditional on every execution exit, before analysis/persistence.
             if let Ok(connection) = lab.connected() {
                 connection.emergency_stop();
@@ -304,17 +294,12 @@ impl Coordinator {
         lab: &Laboratory,
         candidate: &Candidate,
         context: DiagnosticContext,
-        microphone: String,
-        allow_audio: bool,
         record: &mut ResultRecord,
     ) -> Result<()> {
         self.check_cancel()?;
-        self.phase(
-            "recording",
-            "Starting the approved microphone capture before signal output",
-        );
+        self.phase("recording", "Preparing a synthetic recording");
         let snapshot = lab.view()?.device;
-        if context.simulated {
+        {
             lab.acoustics.act(
                 Action::Synthetic {
                     fixture: "three".into(),
@@ -322,37 +307,7 @@ impl Coordinator {
                 },
                 context.clone(),
                 &snapshot,
-                false,
             )?;
-        } else {
-            lab.acoustics.act(
-                Action::Start {
-                    device: microphone,
-                    settings: esc_audio::Settings::default(),
-                },
-                context.clone(),
-                &snapshot,
-                allow_audio,
-            )?;
-            let start = Instant::now();
-            loop {
-                self.check_cancel()?;
-                let audio = lab.acoustics.view(&lab.view()?.device)?;
-                if let Some(error) = audio.error {
-                    bail!("{error}");
-                }
-                if audio
-                    .current
-                    .as_ref()
-                    .is_some_and(|r| r.analysis.sample_count >= 1024)
-                {
-                    break;
-                }
-                if start.elapsed() > Duration::from_secs(4) {
-                    bail!("No microphone samples arrived; no signal test was started");
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
         }
         self.check_cancel()?;
         let mut capture_id = lab
@@ -392,15 +347,6 @@ impl Coordinator {
                     record.context.peripheral = t.peripheral.clone();
                 }
             }
-            let audio = lab.acoustics.view(&snapshot)?;
-            if !context.simulated {
-                if let Some(error) = audio.error {
-                    bail!("Capture failed: {error}");
-                }
-                if !audio.listening && !audio.starting {
-                    bail!("Capture stopped during physical test");
-                }
-            }
             thread::sleep(Duration::from_millis(50));
         }
         lab.connected()?.emergency_stop();
@@ -408,7 +354,7 @@ impl Coordinator {
             bail!("No acknowledged enabled signal was observed; test was not established");
         }
         self.check_cancel()?;
-        if context.simulated {
+        {
             lab.acoustics.act(
                 Action::Save {
                     label: "SIMULATION coordinated experiment".into(),
@@ -416,7 +362,6 @@ impl Coordinator {
                 },
                 context.clone(),
                 &snapshot,
-                false,
             )?;
             let audio = lab.acoustics.view(&lab.view()?.device)?;
             capture_id = audio
@@ -431,26 +376,6 @@ impl Coordinator {
                 .id
                 .clone();
             record.recording = Some(capture_id.clone());
-        } else {
-            // Capture a short STOP tail without scheduling any further motor command.
-            let tail = Instant::now();
-            while tail.elapsed() < Duration::from_millis(300) {
-                self.check_cancel()?;
-                thread::sleep(Duration::from_millis(20));
-            }
-            lab.acoustics.stop();
-            let timeout = Instant::now();
-            loop {
-                self.check_cancel()?;
-                let a = lab.acoustics.view(&lab.view()?.device)?;
-                if !a.listening && !a.starting {
-                    break;
-                }
-                if timeout.elapsed() > Duration::from_secs(3) {
-                    bail!("Capture did not finish");
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
         }
         self.phase(
             "analysing",
@@ -472,7 +397,6 @@ impl Coordinator {
                 },
                 context,
                 &snapshot,
-                false,
             )?;
             self.wait_analysis(lab, Duration::from_secs(90))?;
         }
@@ -528,7 +452,6 @@ mod tests {
                 },
                 context,
                 &lab.view().unwrap().device,
-                false,
             )
             .unwrap();
         lab.investigation.begin(lab.clone()).unwrap();
@@ -555,17 +478,10 @@ mod tests {
             .clone();
         assert!(lab
             .investigation
-            .approve(
-                lab.clone(),
-                candidate.key.clone(),
-                false,
-                true,
-                String::new(),
-                false
-            )
+            .approve(lab.clone(), candidate.key.clone(), false, true,)
             .is_err());
         lab.investigation
-            .approve(lab.clone(), candidate.key, true, true, String::new(), false)
+            .approve(lab.clone(), candidate.key, true, true)
             .unwrap();
         wait(&lab, Duration::from_secs(15));
         let result = lab.investigation.records().pop().unwrap();
@@ -610,7 +526,7 @@ mod tests {
             .candidates[0]
             .clone();
         lab.investigation
-            .approve(lab.clone(), c.key, true, true, String::new(), false)
+            .approve(lab.clone(), c.key, true, true)
             .unwrap();
         lab.stop().unwrap();
         wait(&lab, Duration::from_secs(4));

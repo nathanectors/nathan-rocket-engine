@@ -252,57 +252,6 @@ async fn workflow_control(
     lab.control(action, authorized).map_err(|e| e.to_string())
 }
 #[tauri::command]
-async fn audio_snapshot(
-    lab: State<'_, Laboratory>,
-) -> Result<lab_host::acoustics::AudioView, String> {
-    lab.acoustics
-        .view(&lab.view().map_err(|e| e.to_string())?.device)
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn audio_devices() -> Result<Vec<lab_host::acoustics::Microphone>, String> {
-    lab_host::acoustics::Acoustics::microphones().map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn audio_action(
-    lab: State<'_, Laboratory>,
-    action: lab_host::acoustics::Action,
-    battery: Option<lab_host::diagnostics::Battery>,
-    esc_model: String,
-) -> Result<(), String> {
-    if matches!(
-        action,
-        lab_host::acoustics::Action::StopDiagnostics
-            | lab_host::acoustics::Action::Unexpected { .. }
-    ) {
-        let _ = lab.stop();
-    }
-    if let lab_host::acoustics::Action::ImportMeasurements { text, source } = &action {
-        let imported =
-            lab_host::diagnostics::measurements::csv(text, source).map_err(|e| e.to_string())?;
-        if imported.alarm {
-            let _ = lab.stop();
-        }
-    }
-    let starting = matches!(&action, lab_host::acoustics::Action::SmartStart { .. });
-    if matches!(&action, lab_host::acoustics::Action::PauseAudio) && lab.investigation.is_busy() {
-        let _ = lab.stop();
-    }
-    let context = lab
-        .diagnostic_context(battery, esc_model)
-        .map_err(|e| e.to_string())?;
-    let snapshot = lab.view().map_err(|e| e.to_string())?.device;
-    lab.acoustics
-        .act(action, context, &snapshot, true)
-        .map_err(|e| e.to_string())?;
-    if starting {
-        lab.investigation
-            .begin(lab.inner().clone())
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-#[tauri::command]
 async fn investigation_recover(lab: State<'_, Laboratory>, authorized: bool) -> Result<(), String> {
     lab.recover_investigation(authorized)
         .map_err(|e| e.to_string())
@@ -321,57 +270,9 @@ async fn investigation_approve(
     key: String,
     authorized: bool,
     battery_disconnected: bool,
-    microphone: String,
 ) -> Result<(), String> {
     lab.investigation
-        .approve(
-            lab.inner().clone(),
-            key,
-            authorized,
-            battery_disconnected,
-            microphone,
-            true,
-        )
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn audio_import_reference(lab: State<'_, Laboratory>) -> Result<Option<String>, String> {
-    if lab
-        .investigation
-        .view(lab.inner())
-        .map_err(|e| e.to_string())?
-        .busy
-    {
-        return Err("Wait for the investigation to finish before importing a reference".into());
-    }
-    let Some(file) = rfd::AsyncFileDialog::new()
-        .set_title("Import local reference audio; not ESC evidence")
-        .add_filter("WAV recording", &["wav"])
-        .pick_file()
-        .await
-    else {
-        return Ok(None);
-    };
-    if std::fs::metadata(file.path())
-        .map_err(|e| e.to_string())?
-        .len()
-        > 50_000_000
-    {
-        return Err("WAV must be at most 50 MB / 60 seconds".into());
-    }
-    let bytes = std::fs::read(file.path()).map_err(|e| e.to_string())?;
-    let source = file
-        .path()
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let context = lab
-        .diagnostic_context(None, "WANGCL 40A".into())
-        .map_err(|e| e.to_string())?;
-    lab.acoustics
-        .import_reference(&bytes, source, context)
-        .map(Some)
+        .approve(lab.inner().clone(), key, authorized, battery_disconnected)
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
@@ -443,27 +344,9 @@ async fn measurement_import(lab: State<'_, Laboratory>) -> Result<Option<String>
             },
             context,
             &snapshot,
-            true,
         )
         .map_err(|e| e.to_string())?;
     Ok(Some(source))
-}
-#[tauri::command]
-async fn audio_export(
-    lab: State<'_, Laboratory>,
-    ids: Vec<String>,
-) -> Result<Option<String>, String> {
-    let Some(parent) = rfd::AsyncFileDialog::new()
-        .set_title("Choose a folder for the local WAV + JSON diagnostic bundle")
-        .pick_folder()
-        .await
-    else {
-        return Ok(None);
-    };
-    lab.acoustics
-        .export(parent.path().to_path_buf(), ids)
-        .map(|p| Some(p.to_string_lossy().into_owned()))
-        .map_err(|e| e.to_string())
 }
 fn main() {
     tauri::Builder::default()
@@ -496,11 +379,6 @@ fn main() {
             investigation_snapshot,
             investigation_recover,
             investigation_approve,
-            audio_import_reference,
-            audio_snapshot,
-            audio_devices,
-            audio_action,
-            audio_export,
             measurement_import,
             workflow_select,
             workflow_inspect,

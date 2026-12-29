@@ -1,6 +1,6 @@
 # Nathan Motor Controller
 
-A Rust ESP32 throttle controller with a simple Tauri desktop transmitter. **Two screens: Setup and Controller.** Scoped to secured, unloaded electric motor/ESC bench testing—no propeller or driven load.
+A Rust ESP32 throttle controller with a simple Tauri desktop transmitter. **Setup, Controller and Rocket.** Scoped to secured, unloaded electric motor/ESC bench testing—no propeller or driven load.
 
 ![Control screen](docs/screenshots/rc-control.png)
 
@@ -21,13 +21,13 @@ macOS needs native Rust, Node.js ≥22.12, npm and Xcode Command Line Tools. Fir
 
 A percentage is a **throttle command**, not RPM or measured power. Unidirectional control uses **0% = 1000 µs (stop), 1% = 1216 µs, 100% = 1252 µs**. Values between 1% and 100% interpolate across 1216–1252 µs, rounded to whole microseconds. Click anywhere on the slider or enter an exact integer percentage. The operator observed starting at 1216 µs on this unloaded setup; this is not a guaranteed threshold under other conditions. The **Enable motor control** confirmation explicitly grants the 1252 µs operating ceiling for this session while disarmed; no separate Setup action is needed. Reconnects never restore this grant automatically; firmware guards still reject unsupported commands without clipping.
 
-## Settings, calibration and listening
+## Settings, calibration and observation
 
 Collapsed **Advanced setup** contains supported runtime parameters, acknowledged values, Apply, Save, Restore defaults and saved profiles. Apply/load require Disarmed and signal OFF. Saved settings never contain active output, arming approval or an extended-range grant. GPIO25 is the supported output; changing the displayed GPIO cannot claim unsupported routing.
 
 Calibration is separate from normal startup and throttle. Research found no verified manufacturer timing procedure for this particular WANGCL unit. Physical calibration is therefore unavailable; a clearly labelled simulation practice remains available. No full-throttle sequence runs automatically. See [ESC documentation assessment and firmware audit](docs/rc-controller.md).
 
-**Optional listening** in Control records local audio and device/throttle events. It shows concise acoustic candidates, never measured RPM. It cannot arm, raise throttle or clear STOP. **Advanced diagnostics** retains timing, meaningful logs, strict Errors only, full protocol history, export and optional isolated loopback testing. It is never a prerequisite for Control.
+**Rocket** displays [GY-91 motion and relative height](docs/gy91-sensor.md) with four illustrative engine bars. The local microphone recorder has been removed. **Advanced diagnostics** retains timing, meaningful logs, strict Errors only, full protocol history, export and optional isolated loopback testing. It is never a prerequisite for Control.
 
 ## Hardware
 

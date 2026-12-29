@@ -1,3 +1,4 @@
+pub mod environment;
 pub use esc_core::command::Command;
 use esc_core::{
     config::{pulse_to_duty, Config},
@@ -16,6 +17,8 @@ pub struct Gy91Probe {
     pub listening: bool,
     #[serde(default)]
     pub motion: Option<Gy91Motion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<environment::Environment>,
     pub results: Vec<Gy91Chip>,
     pub message: String,
 }
@@ -34,7 +37,7 @@ pub struct Gy91Motion {
     pub angular_velocity_dps: [f32; 3],
     pub die_temperature_c: f32,
 }
-/// MPU9250 big-endian burst at 0x3B, explicitly configured ±2 g and ±250 °/s.
+/// MPU-6500/9250/9255 big-endian burst at 0x3B, explicitly configured ±2 g and ±250 °/s.
 pub fn decode_gy91_motion(bytes: &[u8; 14], timestamp_ms: u64) -> Gy91Motion {
     let word = |i| f32::from(i16::from_be_bytes([bytes[i], bytes[i + 1]]));
     Gy91Motion {
@@ -339,10 +342,13 @@ impl Device {
                     } else if self.esc.state() != State::Disarmed || self.esc.signal() {
                         Err("GY-91 probe requires Disarmed and signal OFF")
                     } else {
-                        Ok(
-                            "GY-91 identification probe requested; no sensor configuration writes"
-                                .into(),
-                        )
+                        Ok(match request.command {
+                            Operation::Gy91Probe => {
+                                "GY-91 identification probe requested; no sensor configuration writes"
+                            }
+                            _ => "GY-91 live readings requested; checking chip ID before configuration",
+                        }
+                        .into())
                     }
                 }
                 Operation::PwmSelfTestStatus { .. } => Ok("Isolated PWM test status".into()),

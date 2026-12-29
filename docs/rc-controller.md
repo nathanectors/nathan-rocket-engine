@@ -1,6 +1,6 @@
 # RC transmitter redesign — 30 November 2026
 
-The normal product is Setup → Controller. The old Configure questionnaire, evidence references, diagnostic milestone gates, research hypotheses, planners and experiment designer are removed from the normal frontend. Useful physical capture and logging remain under optional Advanced diagnostics. The large research acoustic panel is replaced by a small microphone observer. Existing Rust research modules and historical profiles remain available for compatibility; none grants or gates normal manual transmitter authority.
+The three tabs are Setup, Controller and Rocket. The old Configure questionnaire, evidence references, diagnostic milestone gates, research hypotheses, planners and experiment designer are removed from the normal frontend. Useful physical capture and logging remain under optional Advanced diagnostics. The microphone observer has been removed. Existing Rust research modules and historical profiles remain available for compatibility; none grants or gates normal manual transmitter authority.
 
 ## Command and restoration semantics
 
@@ -36,7 +36,7 @@ Primary API references: [ESP-IDF 5.3.3 LEDC](https://docs.espressif.com/projects
 
 ## Development validation
 
-Browser tests use only the existing simulator-only localhost adapter, which cannot open real ports or flash. Native dev verification uses `NATHAN_DEV_SIMULATION=1`: a temporary data store, automatic simulator connection and explicit physical-connection/flash/reset rejection. No real serial, microphone, board reset, firmware flash or motor actuation is part of this redesign validation. Screenshots show the two actual new screens; Control is labelled practice, not a physical spinning motor.
+Browser tests use only the existing simulator-only localhost adapter, which cannot open real ports or flash. Native dev verification uses `NATHAN_DEV_SIMULATION=1`: a temporary data store, automatic simulator connection and explicit physical-connection/flash/reset rejection. No real serial, microphone, board reset, firmware flash or motor actuation is part of this redesign validation. Screenshots show the bench interface; Control is labelled practice, not a physical spinning motor.
 
 
 Final automated checks: **104 Rust host tests, 19 frontend unit tests and 13 browser flows passed**. Formatting, strict host/native Clippy, Svelte/TypeScript/accessibility and frontend formatting passed. Strict Clippy and release compilation for `xtensa-esp32-espidf` passed; `cargo xtask build` produced the macOS app bundle. Development startup was exercised with the hardware-disabled simulation flag. No physical hardware was used for these checks.

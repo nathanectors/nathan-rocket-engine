@@ -1,4 +1,4 @@
-import type { Battery } from './acoustics';
+import type { Battery } from './models';
 import type { Config, Port, Telemetry } from './models';
 export type WorkflowStep = 'setup' | 'configure' | 'run';
 export interface Review {

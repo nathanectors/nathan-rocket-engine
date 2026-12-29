@@ -49,10 +49,10 @@ async function snapshot(page: Page) {
     return (await r.json()).value;
   });
 }
-test('two screens, simple setup and screenshot', async ({ page }) => {
+test('three screens, simple setup and screenshot', async ({ page }) => {
   await expect(
     page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button'),
-  ).toHaveCount(2);
+  ).toHaveCount(3);
   await expect(page.getByRole('button', { name: 'Controller', exact: true })).toBeDisabled();
   await page.route('http://127.0.0.1:1431/', async (route) => {
     const body = route.request().postDataJSON();
@@ -195,15 +195,11 @@ test('physical percentage ceiling is explained and never silently clipped or sen
   expect(throttleCommands).toBe(0);
   expect((await snapshot(page)).device.telemetry.pulse_us).toBe(1000);
 });
-test('optional audio has no authority and diagnostic errors filter remains exact', async ({
-  page,
-}) => {
+test('diagnostic errors filter remains exact', async ({ page }) => {
   await practice(page);
-  await page.getByRole('button', { name: 'Load practice recording' }).click();
   await expect(
     page.getByRole('button', { name: 'Enable motor control', exact: true }),
   ).toBeEnabled();
-  await expect(page.getByText('Beeping', { exact: true })).toBeVisible({ timeout: 20000 });
   expect((await snapshot(page)).device.telemetry.signal).toBe(false);
   await page.getByText('Advanced diagnostics', { exact: false }).first().click();
   await page.getByLabel('Errors only', { exact: true }).check();
@@ -392,6 +388,12 @@ test('motion chart renders test fixtures, marks stale values and stops when hidd
         listening,
         message: 'Browser test fixture — no physical measurement',
         results: [],
+        environment: {
+          pressure_hpa: 1006.53,
+          pressure_altitude_m: 56.1,
+          magnetic_ut: [0, 18, -42],
+          heading_deg: acceleration === 0.25 ? 90 : null,
+        },
         motion: {
           timestamp_ms: stamp,
           acceleration_g: [acceleration, -0.5, 1],
@@ -415,12 +417,16 @@ test('motion chart renders test fixtures, marks stale values and stops when hidd
     page.getByRole('img', { name: 'Acceleration over time for X, Y and Z axes' }),
   ).toBeVisible();
   stamp += 1000;
+  await expect(page.getByText('90° E', { exact: true })).toBeVisible();
   acceleration = 0.75;
+  await expect(page.getByText('Hold level', { exact: false })).toBeVisible();
+  await expect(page.getByText('1006.53 hPa', { exact: true })).toBeVisible();
   await expect(page.getByRole('cell', { name: '0.750', exact: true })).toBeVisible();
   await page.screenshot({ path: '../docs/screenshots/gy91-motion-fixture.png', fullPage: true });
   await expect(page.getByText('Waiting for fresh readings…', { exact: true })).toBeVisible({
     timeout: 5000,
   });
+  await expect(page.getByText('Atmosphere and compass · historical')).toBeVisible();
   await page.getByText('GY-91 sensor · live motion', { exact: true }).click();
   await expect.poll(() => stops).toBeGreaterThan(0);
   expect((await snapshot(page)).device.telemetry.signal).toBe(false);
@@ -461,4 +467,75 @@ test('device selection stays explicit when several USB controllers are listed', 
   await page.getByRole('button', { name: /Refresh/ }).click();
   await expect(select).toHaveValue('/dev/cu.usbserial-second');
   expect((await snapshot(page)).device.connected).toBe(false);
+});
+
+test('Rocket starts on one moving sample, reacts to tilt and releases observation on exit', async ({
+  page,
+}) => {
+  await practice(page);
+  let listening = false,
+    stamp = 0,
+    tilted = false,
+    stops = 0;
+  const commands: string[] = [];
+  await page.route('http://127.0.0.1:1431/', async (route) => {
+    const { command, args } = route.request().postDataJSON();
+    commands.push(command);
+    if (command === 'gy91_listen') {
+      listening = args.enabled;
+      if (!listening) stops++;
+      await route.fulfill({ json: { ok: true, value: null } });
+      return;
+    }
+    const response = await route.fetch();
+    const body = await response.json();
+    if (command === 'snapshot' && body.ok) {
+      const d = body.value.device;
+      d.simulated = false;
+      d.device.simulated = false;
+      d.device.features.push('gy91-probe-gpio21-22-v1');
+      if (listening) {
+        if (tilted || !stamp) stamp += 400;
+        d.gy91 = {
+          timestamp_ms: stamp,
+          active: false,
+          listening,
+          results: [],
+          message: 'Browser fixture · no physical measurements',
+          motion: {
+            timestamp_ms: stamp,
+            acceleration_g: tilted ? [0.342, 0, 0.94] : [0, 0, 1],
+            angular_velocity_dps: [6, 0, 0],
+            die_temperature_c: 25,
+          },
+          environment: {
+            pressure_altitude_m: tilted ? 24 : 20,
+            pressure_hpa: 1011,
+            magnetic_ut: null,
+            heading_deg: null,
+            compass_status: 'No AK8963 reply at 0x0C',
+          },
+        };
+      }
+    }
+    await route.fulfill({ json: body });
+  });
+  await page.getByRole('button', { name: 'Rocket', exact: true }).click();
+  const start = page.getByRole('button', { name: 'Start', exact: true });
+  await expect(start).toBeDisabled();
+  await page.getByLabel('ESC battery is physically disconnected', { exact: true }).check();
+  await start.click();
+
+  const panel = page.getByRole('region', { name: 'Rocket visualization' });
+  await expect(panel).toContainText('Upright');
+  tilted = true;
+  await expect(panel).toContainText('Tilted');
+  await expect(panel).toContainText('+4.0 m');
+  await expect(page.getByText('No AK8963 reply at 0x0C')).toBeVisible();
+  await page.waitForTimeout(450);
+  await page.screenshot({ path: '../docs/screenshots/rocket-fixture.png', fullPage: true });
+  await page.getByRole('button', { name: 'Controller', exact: true }).click();
+  await expect.poll(() => stops).toBeGreaterThan(0);
+  expect(commands).not.toContain('transmitter_control');
+  expect((await snapshot(page)).device.telemetry.signal).toBe(false);
 });

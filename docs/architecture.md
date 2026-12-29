@@ -1,10 +1,10 @@
 # Architecture
 
-Nathan is a native RC-style desktop transmitter for unloaded ESC/motor bench work. **Setup and Control are the only primary screens.** There is no mandatory diagnostic/evidence questionnaire.
+Nathan is a native RC-style desktop transmitter for unloaded ESC/motor bench work. **The primary screens are Setup, Controller and Rocket.** There is no mandatory diagnostic/evidence questionnaire.
 
 ## Ownership
 
-- `desktop/src/App.svelte`: Setup, Control, explicit action confirmations, percentage input, status and collapsed advanced settings/diagnostics. UI slider changes are coalesced; STOP cancels unsent values. `SimpleAudio.svelte` is an optional local observer, never an authority to change motor output.
+- `desktop/src/App.svelte`: Setup, Control, explicit action confirmations, percentage input, status and collapsed advanced settings/diagnostics. UI slider changes are coalesced; STOP cancels unsent values. `RocketView.svelte` renders session-local visual references with no actuator IPC.
 - `desktop/src-tauri`: typed IPC and OS integration. The webview has no shell/serial/filesystem powers. One-click installation uses the existing Rust job executor.
 - `lab-host::transmitter`: normal manual control and safe settings persistence. Checks compatible protocol/chip/safety capabilities, authorization, state and operating limits. Percentages map over configured stop/neutral → maximum and are rejected outside limits without clipping. New conservative profiles restore without diagnostic review while remaining disabled.
 - `lab-host::device`: one serial actor per transport, bounded command queue and frame decoder, priority STOP, bounded meaningful/verbose logs and heartbeat tied to a current UI lease. Real serial and simulation share the protocol. UI rendering never touches a serial handle.
@@ -26,7 +26,7 @@ One workspace and committed lockfiles serve native macOS and target-specific Xte
 
 ## Optional observation and retained diagnostics
 
-`esc-audio` implements portable WAV/DSP; `lab-host::acoustics` owns optional native CPAL capture. Explicit listening is bounded, local and nonblocking; stream loss is incomplete input. Audio records share host-observed command/device events, not a calibrated ESC clock. Acoustic candidates never confirm RPM, arming or safe rotation and never change throttle.
+Offline WAV analysis and historical records remain available to research code. Native capture, playback, microphone permission and audio IPC have been removed. Coordinated audio experiments are simulation-only.
 
 The previous research backend (`esc-diagnostics`, coordinator, milestone/evidence history) remains an optional compatibility facility. It is not a normal control prerequisite and has no authority to restore motion. The obsolete research acoustic component and normal experiment-designer interface have been removed. Useful logs and isolated loopback remain behind Advanced diagnostics. GPIO32 capture requires a physically isolated GPIO25 jumper and retains its separate lease/deadline and shared-MCU-clock limitations.
 

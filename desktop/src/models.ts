@@ -1,3 +1,12 @@
+export interface Battery {
+  manufacturer: string;
+  chemistry: string;
+  cells: number;
+  nominal_v: number;
+  full_v: number;
+  capacity_mah: number;
+  advertised_c: number;
+}
 import type { Review, WorkflowStatus } from './ux';
 export interface Config {
   min: number;
@@ -76,7 +85,7 @@ export interface Experiment {
   steps: Record<string, unknown>[];
 }
 export interface Profile {
-  battery?: import('./acoustics').Battery | null;
+  battery?: Battery | null;
   device?: Capabilities | null;
   binding?: string | null;
   modified_ms?: number;
@@ -119,6 +128,13 @@ export interface View {
       rejected_frames?: number;
     };
     gy91?: {
+      environment?: {
+        pressure_hpa: number | null;
+        pressure_altitude_m: number | null;
+        magnetic_ut: number[] | null;
+        heading_deg: number | null;
+        compass_status?: string | null;
+      } | null;
       listening: boolean;
       motion: {
         timestamp_ms: number;

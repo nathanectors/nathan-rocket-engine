@@ -6,7 +6,6 @@ license.workspace = true
 [dependencies]
 esc-diagnostics.workspace = true
 esc-audio.workspace = true
-cpal = { workspace = true, optional = true }
 esc-core.workspace = true
 esc-protocol.workspace = true
 serde.workspace = true
@@ -17,18 +16,9 @@ anyhow.workspace = true
 workspace = true
 
 [features]
-microphone = ["dep:cpal"]
 ui-test = []
 
 [[bin]]
 name = "ux-simulator-server"
 path = "src/bin/ux-simulator-server.rs"
 required-features = ["ui-test"]
-
-[[example]]
-name = "listen_only"
-required-features = ["microphone"]
-
-[[example]]
-name = "startup_observation"
-required-features = ["microphone"]
